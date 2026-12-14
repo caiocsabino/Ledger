@@ -47,7 +47,7 @@ cmake-build-*/
 CMakeFiles/
 CMakeCache.txt
 cmake_install.cmake
-Makefile
+# (hand-written Makefiles are tracked, e.g. sample/sandbox/Makefile)
 install_manifest.txt
 compile_commands.json
 
@@ -66,3 +66,10 @@ vcpkg_installed/
 # test output & cache
 Testing/
 .cache/
+
+# macOS / debug symbols / Python / Java build output
+.DS_Store
+*.dSYM/
+__pycache__/
+*.pyc
+*.class

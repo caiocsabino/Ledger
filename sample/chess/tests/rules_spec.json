@@ -1,0 +1,1179 @@
+{
+ "ceiling": 10000000000000,
+ "perft": [
+  {
+   "name": "startpos",
+   "fen": "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+   "depth": 4,
+   "nodes": 197281
+  },
+  {
+   "name": "kiwipete",
+   "fen": "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+   "depth": 3,
+   "nodes": 97862
+  },
+  {
+   "name": "position3",
+   "fen": "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+   "depth": 4,
+   "nodes": 43238
+  },
+  {
+   "name": "position4",
+   "fen": "r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1",
+   "depth": 3,
+   "nodes": 9467
+  },
+  {
+   "name": "position5",
+   "fen": "rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8",
+   "depth": 3,
+   "nodes": 62379
+  },
+  {
+   "name": "position6",
+   "fen": "r4rk1/1pp1qppp/p1np1n2/2b1p1B1/2B1P1b1/P1NP1N2/1PP1QPPP/R4RK1 w - - 0 10",
+   "depth": 3,
+   "nodes": 89890
+  }
+ ],
+ "games": [
+  {
+   "name": "fools_mate",
+   "why": "black mates in 2: checkmate, black wins",
+   "setup": null,
+   "steps": [
+    {
+     "ts": 2000,
+     "op": "move",
+     "uci": "f2f3"
+    },
+    {
+     "ts": 3000,
+     "op": "move",
+     "uci": "e7e5"
+    },
+    {
+     "ts": 4000,
+     "op": "move",
+     "uci": "g2g4"
+    },
+    {
+     "ts": 5000,
+     "op": "move",
+     "uci": "d8h4"
+    }
+   ],
+   "expect": {
+    "fen": "rnb1kbnr/pppp1ppp/8/4p3/6Pq/5P2/PPPPP2P/RNBQKBNR w KQkq - 1 3",
+    "status": 1,
+    "result": 2,
+    "moveCount": 4,
+    "totalElapsed": 4000,
+    "white": 608000,
+    "black": 608000,
+    "gamesPlayed": 1,
+    "moveTimes": [
+     1000,
+     1000,
+     1000,
+     1000
+    ],
+    "sequence": 4
+   }
+  },
+  {
+   "name": "scholars_mate",
+   "why": "white mates: checkmate, white wins",
+   "setup": null,
+   "steps": [
+    {
+     "ts": 2000,
+     "op": "move",
+     "uci": "e2e4"
+    },
+    {
+     "ts": 3000,
+     "op": "move",
+     "uci": "e7e5"
+    },
+    {
+     "ts": 4000,
+     "op": "move",
+     "uci": "f1c4"
+    },
+    {
+     "ts": 5000,
+     "op": "move",
+     "uci": "b8c6"
+    },
+    {
+     "ts": 6000,
+     "op": "move",
+     "uci": "d1h5"
+    },
+    {
+     "ts": 7000,
+     "op": "move",
+     "uci": "g8f6"
+    },
+    {
+     "ts": 8000,
+     "op": "move",
+     "uci": "h5f7"
+    }
+   ],
+   "expect": {
+    "fen": "r1bqkb1r/pppp1Qpp/2n2n2/4p3/2B1P3/8/PPPP1PPP/RNB1K1NR b KQkq - 0 4",
+    "status": 1,
+    "result": 1,
+    "moveCount": 7,
+    "totalElapsed": 7000,
+    "white": 616000,
+    "black": 612000,
+    "gamesPlayed": 1,
+    "moveTimes": [
+     1000,
+     1000,
+     1000,
+     1000,
+     1000,
+     1000,
+     1000
+    ],
+    "sequence": 7
+   }
+  },
+  {
+   "name": "stalemate",
+   "why": "Qe7-f7 leaves black Kh8 (white Kg6) without moves and not in check",
+   "setup": {
+    "fen": "7k/4Q3/6K1/8/8/8/8/8 w - - 0 1",
+    "w": 600000,
+    "b": 600000
+   },
+   "steps": [
+    {
+     "ts": 2000,
+     "op": "move",
+     "uci": "e7f7"
+    }
+   ],
+   "expect": {
+    "fen": "7k/5Q2/6K1/8/8/8/8/8 b - - 1 1",
+    "status": 2,
+    "result": 3,
+    "moveCount": 1,
+    "totalElapsed": 500,
+    "white": 604500,
+    "black": 600000,
+    "gamesPlayed": 2,
+    "moveTimes": [
+     500
+    ],
+    "sequence": 2
+   }
+  },
+  {
+   "name": "castling_and_rights",
+   "why": "both sides castle kingside; rights KQkq all gone",
+   "setup": null,
+   "steps": [
+    {
+     "ts": 2000,
+     "op": "move",
+     "uci": "e2e4"
+    },
+    {
+     "ts": 3000,
+     "op": "move",
+     "uci": "e7e5"
+    },
+    {
+     "ts": 4000,
+     "op": "move",
+     "uci": "g1f3"
+    },
+    {
+     "ts": 5000,
+     "op": "move",
+     "uci": "b8c6"
+    },
+    {
+     "ts": 6000,
+     "op": "move",
+     "uci": "f1c4"
+    },
+    {
+     "ts": 7000,
+     "op": "move",
+     "uci": "g8f6"
+    },
+    {
+     "ts": 8000,
+     "op": "move",
+     "uci": "e1g1"
+    },
+    {
+     "ts": 9000,
+     "op": "move",
+     "uci": "f8c5"
+    },
+    {
+     "ts": 10000,
+     "op": "move",
+     "uci": "d2d3"
+    },
+    {
+     "ts": 11000,
+     "op": "move",
+     "uci": "e8g8"
+    }
+   ],
+   "expect": {
+    "fen": "r1bq1rk1/pppp1ppp/2n2n2/2b1p3/2B1P3/3P1N2/PPP2PPP/RNBQ1RK1 w - - 1 6",
+    "status": 0,
+    "result": 0,
+    "moveCount": 10,
+    "totalElapsed": 10000,
+    "white": 620000,
+    "black": 620000,
+    "gamesPlayed": 1,
+    "moveTimes": [
+     1000,
+     1000,
+     1000,
+     1000,
+     1000,
+     1000,
+     1000,
+     1000,
+     1000,
+     1000
+    ],
+    "sequence": 10
+   }
+  },
+  {
+   "name": "castle_through_attacked_square_fails",
+   "why": "Rf8 attacks f1: O-O passes through it (illegal); O-O-O is fine",
+   "setup": {
+    "fen": "5rk1/8/8/8/8/8/8/R3K2R w KQ - 0 1",
+    "w": 600000,
+    "b": 600000
+   },
+   "steps": [
+    {
+     "ts": 2000,
+     "op": "move",
+     "uci": "e1g1",
+     "expect": "failed"
+    },
+    {
+     "ts": 3000,
+     "op": "move",
+     "uci": "e1c1"
+    }
+   ],
+   "expect": {
+    "fen": "5rk1/8/8/8/8/8/8/2KR3R b - - 1 1",
+    "status": 0,
+    "result": 0,
+    "moveCount": 1,
+    "totalElapsed": 1500,
+    "white": 603500,
+    "black": 600000,
+    "gamesPlayed": 2,
+    "moveTimes": [
+     1500
+    ],
+    "sequence": 3
+   }
+  },
+  {
+   "name": "castle_out_of_check_fails",
+   "why": "king in check from the e-file: neither castling is legal",
+   "setup": {
+    "fen": "4r1k1/8/8/8/8/8/8/R3K2R w KQ - 0 1",
+    "w": 600000,
+    "b": 600000
+   },
+   "steps": [
+    {
+     "ts": 2000,
+     "op": "move",
+     "uci": "e1g1",
+     "expect": "failed"
+    },
+    {
+     "ts": 3000,
+     "op": "move",
+     "uci": "e1c1",
+     "expect": "failed"
+    }
+   ],
+   "expect": {
+    "fen": "4r1k1/8/8/8/8/8/8/R3K2R w KQ - 0 1",
+    "status": 0,
+    "result": 0,
+    "moveCount": 0,
+    "totalElapsed": 0,
+    "white": 600000,
+    "black": 600000,
+    "gamesPlayed": 2,
+    "moveTimes": [],
+    "sequence": 3
+   }
+  },
+  {
+   "name": "en_passant",
+   "why": "black d7d5 next to white pawn on e5: exd6 e.p. removes the d5 pawn",
+   "setup": null,
+   "steps": [
+    {
+     "ts": 2000,
+     "op": "move",
+     "uci": "e2e4"
+    },
+    {
+     "ts": 3000,
+     "op": "move",
+     "uci": "a7a6"
+    },
+    {
+     "ts": 4000,
+     "op": "move",
+     "uci": "e4e5"
+    },
+    {
+     "ts": 5000,
+     "op": "move",
+     "uci": "d7d5"
+    },
+    {
+     "ts": 6000,
+     "op": "move",
+     "uci": "e5d6"
+    }
+   ],
+   "expect": {
+    "fen": "rnbqkbnr/1pp1pppp/p2P4/8/8/8/PPPP1PPP/RNBQKBNR b KQkq - 0 3",
+    "status": 0,
+    "result": 0,
+    "moveCount": 5,
+    "totalElapsed": 5000,
+    "white": 612000,
+    "black": 608000,
+    "gamesPlayed": 1,
+    "moveTimes": [
+     1000,
+     1000,
+     1000,
+     1000,
+     1000
+    ],
+    "sequence": 5
+   }
+  },
+  {
+   "name": "promotion",
+   "why": "a7a8q promotes to a white queen (fen shows Q on a8)",
+   "setup": {
+    "fen": "8/P6k/8/8/8/8/8/K7 w - - 0 1",
+    "w": 600000,
+    "b": 600000
+   },
+   "steps": [
+    {
+     "ts": 2000,
+     "op": "move",
+     "uci": "a7a8q"
+    }
+   ],
+   "expect": {
+    "fen": "Q7/7k/8/8/8/8/8/K7 b - - 0 1",
+    "status": 0,
+    "result": 0,
+    "moveCount": 1,
+    "totalElapsed": 500,
+    "white": 604500,
+    "black": 600000,
+    "gamesPlayed": 2,
+    "moveTimes": [
+     500
+    ],
+    "sequence": 2
+   }
+  },
+  {
+   "name": "promotion_missing_piece_fails",
+   "why": "a pawn reaching the last rank without a promotion piece is illegal",
+   "setup": {
+    "fen": "8/P6k/8/8/8/8/8/K7 w - - 0 1",
+    "w": 600000,
+    "b": 600000
+   },
+   "steps": [
+    {
+     "ts": 2000,
+     "op": "move",
+     "uci": "a7a8",
+     "expect": "failed"
+    }
+   ],
+   "expect": {
+    "fen": "8/P6k/8/8/8/8/8/K7 w - - 0 1",
+    "status": 0,
+    "result": 0,
+    "moveCount": 0,
+    "totalElapsed": 0,
+    "white": 600000,
+    "black": 600000,
+    "gamesPlayed": 2,
+    "moveTimes": [],
+    "sequence": 2
+   }
+  },
+  {
+   "name": "insufficient_material",
+   "why": "Bxa3 leaves K+B vs K: draw (K+B vs K+P is not dead)",
+   "setup": {
+    "fen": "4k3/8/8/8/8/p7/8/2B1K3 w - - 0 1",
+    "w": 600000,
+    "b": 600000
+   },
+   "steps": [
+    {
+     "ts": 2000,
+     "op": "move",
+     "uci": "c1a3"
+    }
+   ],
+   "expect": {
+    "fen": "4k3/8/8/8/8/B7/8/4K3 b - - 0 1",
+    "status": 3,
+    "result": 3,
+    "moveCount": 1,
+    "totalElapsed": 500,
+    "white": 604500,
+    "black": 600000,
+    "gamesPlayed": 2,
+    "moveTimes": [
+     500
+    ],
+    "sequence": 2
+   }
+  },
+  {
+   "name": "fifty_move_rule",
+   "why": "halfmove clock reaches 100 after Ra1-a2: draw",
+   "setup": {
+    "fen": "4k3/8/8/8/8/8/8/R3K3 w - - 99 80",
+    "w": 600000,
+    "b": 600000
+   },
+   "steps": [
+    {
+     "ts": 2000,
+     "op": "move",
+     "uci": "a1a2"
+    }
+   ],
+   "expect": {
+    "fen": "4k3/8/8/8/8/8/R7/4K3 b - - 100 80",
+    "status": 4,
+    "result": 3,
+    "moveCount": 1,
+    "totalElapsed": 500,
+    "white": 604500,
+    "black": 600000,
+    "gamesPlayed": 2,
+    "moveTimes": [
+     500
+    ],
+    "sequence": 2
+   }
+  },
+  {
+   "name": "threefold_repetition",
+   "why": "start position occurs three times after 8 plies",
+   "setup": null,
+   "steps": [
+    {
+     "ts": 2000,
+     "op": "move",
+     "uci": "g1f3"
+    },
+    {
+     "ts": 3000,
+     "op": "move",
+     "uci": "g8f6"
+    },
+    {
+     "ts": 4000,
+     "op": "move",
+     "uci": "f3g1"
+    },
+    {
+     "ts": 5000,
+     "op": "move",
+     "uci": "f6g8"
+    },
+    {
+     "ts": 6000,
+     "op": "move",
+     "uci": "g1f3"
+    },
+    {
+     "ts": 7000,
+     "op": "move",
+     "uci": "g8f6"
+    },
+    {
+     "ts": 8000,
+     "op": "move",
+     "uci": "f3g1"
+    },
+    {
+     "ts": 9000,
+     "op": "move",
+     "uci": "f6g8"
+    }
+   ],
+   "expect": {
+    "fen": "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 8 5",
+    "status": 5,
+    "result": 3,
+    "moveCount": 8,
+    "totalElapsed": 8000,
+    "white": 616000,
+    "black": 616000,
+    "gamesPlayed": 1,
+    "moveTimes": [
+     1000,
+     1000,
+     1000,
+     1000,
+     1000,
+     1000,
+     1000,
+     1000
+    ],
+    "sequence": 8
+   }
+  },
+  {
+   "name": "clock_accounting",
+   "why": "60s+2s: white spends 10000 -> 52000; black spends 3000 -> 59000; elapsed 13000",
+   "setup": null,
+   "steps": [
+    {
+     "ts": 2000,
+     "op": "new",
+     "base": 60000,
+     "inc": 2000
+    },
+    {
+     "ts": 12000,
+     "op": "move",
+     "uci": "e2e4"
+    },
+    {
+     "ts": 15000,
+     "op": "move",
+     "uci": "e7e5"
+    }
+   ],
+   "expect": {
+    "fen": "rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq e6 0 2",
+    "status": 0,
+    "result": 0,
+    "moveCount": 2,
+    "totalElapsed": 13000,
+    "white": 52000,
+    "black": 59000,
+    "gamesPlayed": 2,
+    "moveTimes": [
+     10000,
+     3000
+    ],
+    "sequence": 3
+   }
+  },
+  {
+   "name": "flag_fall_on_move",
+   "why": "move arrives after white's 1s clock expired: no move is made, black wins on time",
+   "setup": null,
+   "steps": [
+    {
+     "ts": 2000,
+     "op": "new",
+     "base": 1000,
+     "inc": 0
+    },
+    {
+     "ts": 3500,
+     "op": "move",
+     "uci": "e2e4"
+    }
+   ],
+   "expect": {
+    "fen": "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+    "status": 7,
+    "result": 2,
+    "moveCount": 0,
+    "totalElapsed": 1500,
+    "white": 0,
+    "black": 1000,
+    "gamesPlayed": 2,
+    "moveTimes": [],
+    "sequence": 2
+   }
+  },
+  {
+   "name": "flag_fall_on_tick",
+   "why": "tick after the side to move ran out of time",
+   "setup": null,
+   "steps": [
+    {
+     "ts": 2000,
+     "op": "new",
+     "base": 5000,
+     "inc": 0
+    },
+    {
+     "ts": 3000,
+     "op": "move",
+     "uci": "e2e4"
+    },
+    {
+     "ts": 20000,
+     "op": "tick"
+    }
+   ],
+   "expect": {
+    "fen": "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1",
+    "status": 7,
+    "result": 1,
+    "moveCount": 1,
+    "totalElapsed": 18000,
+    "white": 4000,
+    "black": 0,
+    "gamesPlayed": 2,
+    "moveTimes": [
+     1000
+    ],
+    "sequence": 3
+   }
+  },
+  {
+   "name": "tick_before_flag_only_charges_time",
+   "why": "a tick while the clock still runs does not end the game, it only charges the elapsed time",
+   "setup": null,
+   "steps": [
+    {
+     "ts": 2000,
+     "op": "tick"
+    },
+    {
+     "ts": 100000,
+     "op": "tick"
+    }
+   ],
+   "expect": {
+    "fen": "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+    "status": 0,
+    "result": 0,
+    "moveCount": 0,
+    "totalElapsed": 99000,
+    "white": 501000,
+    "black": 600000,
+    "gamesPlayed": 1,
+    "moveTimes": [],
+    "sequence": 2
+   }
+  },
+  {
+   "name": "timeout_vs_no_mating_material",
+   "why": "black (K+R) flags but white has only K+N which cannot mate: draw",
+   "setup": {
+    "fen": "4k3/r7/8/8/8/8/8/4K2N b - - 0 1",
+    "w": 600000,
+    "b": 1000
+   },
+   "steps": [
+    {
+     "ts": 5000,
+     "op": "tick"
+    }
+   ],
+   "expect": {
+    "fen": "4k3/r7/8/8/8/8/8/4K2N b - - 0 1",
+    "status": 7,
+    "result": 3,
+    "moveCount": 0,
+    "totalElapsed": 3500,
+    "white": 600000,
+    "black": 0,
+    "gamesPlayed": 2,
+    "moveTimes": [],
+    "sequence": 2
+   }
+  },
+  {
+   "name": "timeout_with_mating_material",
+   "why": "black (lone K) flags while white has K+R: white wins",
+   "setup": {
+    "fen": "4k3/8/8/8/8/8/8/R3K3 b - - 0 1",
+    "w": 600000,
+    "b": 1000
+   },
+   "steps": [
+    {
+     "ts": 5000,
+     "op": "tick"
+    }
+   ],
+   "expect": {
+    "fen": "4k3/8/8/8/8/8/8/R3K3 b - - 0 1",
+    "status": 7,
+    "result": 1,
+    "moveCount": 0,
+    "totalElapsed": 3500,
+    "white": 600000,
+    "black": 0,
+    "gamesPlayed": 2,
+    "moveTimes": [],
+    "sequence": 2
+   }
+  },
+  {
+   "name": "resign",
+   "why": "white resigns: black wins",
+   "setup": null,
+   "steps": [
+    {
+     "ts": 2000,
+     "op": "move",
+     "uci": "e2e4"
+    },
+    {
+     "ts": 3000,
+     "op": "resign",
+     "color": 1
+    }
+   ],
+   "expect": {
+    "fen": "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1",
+    "status": 6,
+    "result": 2,
+    "moveCount": 1,
+    "totalElapsed": 2000,
+    "white": 604000,
+    "black": 599000,
+    "gamesPlayed": 1,
+    "moveTimes": [
+     1000
+    ],
+    "sequence": 2
+   }
+  },
+  {
+   "name": "resign_wrong_color_fails",
+   "why": "a command may not resign an invalid color",
+   "setup": null,
+   "steps": [
+    {
+     "ts": 2000,
+     "op": "resign",
+     "color": 0,
+     "expect": "failed"
+    }
+   ],
+   "expect": {
+    "fen": "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+    "status": 0,
+    "result": 0,
+    "moveCount": 0,
+    "totalElapsed": 0,
+    "white": 600000,
+    "black": 600000,
+    "gamesPlayed": 1,
+    "moveTimes": [],
+    "sequence": 1
+   }
+  },
+  {
+   "name": "illegal_moves_fail_without_effect",
+   "why": "failed commands leave the position alone (but consume a sequence number)",
+   "setup": null,
+   "steps": [
+    {
+     "ts": 2000,
+     "op": "move",
+     "uci": "e2e5",
+     "expect": "failed"
+    },
+    {
+     "ts": 3000,
+     "op": "move",
+     "uci": "e7e5",
+     "expect": "failed"
+    },
+    {
+     "ts": 4000,
+     "op": "move",
+     "uci": "zzzz",
+     "expect": "failed"
+    },
+    {
+     "ts": 5000,
+     "op": "move",
+     "uci": "e2e4"
+    }
+   ],
+   "expect": {
+    "fen": "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1",
+    "status": 0,
+    "result": 0,
+    "moveCount": 1,
+    "totalElapsed": 4000,
+    "white": 601000,
+    "black": 600000,
+    "gamesPlayed": 1,
+    "moveTimes": [
+     4000
+    ],
+    "sequence": 4
+   }
+  },
+  {
+   "name": "moves_after_game_over_fail",
+   "why": "no moves once checkmate happened",
+   "setup": null,
+   "steps": [
+    {
+     "ts": 2000,
+     "op": "move",
+     "uci": "f2f3"
+    },
+    {
+     "ts": 3000,
+     "op": "move",
+     "uci": "e7e5"
+    },
+    {
+     "ts": 4000,
+     "op": "move",
+     "uci": "g2g4"
+    },
+    {
+     "ts": 5000,
+     "op": "move",
+     "uci": "d8h4"
+    },
+    {
+     "ts": 6000,
+     "op": "move",
+     "uci": "a2a3",
+     "expect": "failed"
+    }
+   ],
+   "expect": {
+    "fen": "rnb1kbnr/pppp1ppp/8/4p3/6Pq/5P2/PPPPP2P/RNBQKBNR w KQkq - 1 3",
+    "status": 1,
+    "result": 2,
+    "moveCount": 4,
+    "totalElapsed": 4000,
+    "white": 608000,
+    "black": 608000,
+    "gamesPlayed": 1,
+    "moveTimes": [
+     1000,
+     1000,
+     1000,
+     1000
+    ],
+    "sequence": 5
+   }
+  },
+  {
+   "name": "new_game_after_game_over",
+   "why": "a new game can be started; counters restart, gamesPlayed grows",
+   "setup": null,
+   "steps": [
+    {
+     "ts": 2000,
+     "op": "move",
+     "uci": "f2f3"
+    },
+    {
+     "ts": 3000,
+     "op": "move",
+     "uci": "e7e5"
+    },
+    {
+     "ts": 4000,
+     "op": "move",
+     "uci": "g2g4"
+    },
+    {
+     "ts": 5000,
+     "op": "move",
+     "uci": "d8h4"
+    },
+    {
+     "ts": 6000,
+     "op": "new",
+     "base": 30000,
+     "inc": 0
+    },
+    {
+     "ts": 7000,
+     "op": "move",
+     "uci": "e2e4"
+    }
+   ],
+   "expect": {
+    "fen": "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1",
+    "status": 0,
+    "result": 0,
+    "moveCount": 1,
+    "totalElapsed": 1000,
+    "white": 29000,
+    "black": 30000,
+    "gamesPlayed": 2,
+    "moveTimes": [
+     1000
+    ],
+    "sequence": 6
+   }
+  },
+  {
+   "name": "bad_new_game_params_fail",
+   "why": "clock limits are enforced",
+   "setup": null,
+   "steps": [
+    {
+     "ts": 2000,
+     "op": "new",
+     "base": 5,
+     "inc": 0,
+     "expect": "failed"
+    },
+    {
+     "ts": 3000,
+     "op": "new",
+     "base": 60000,
+     "inc": 99999999,
+     "expect": "failed"
+    }
+   ],
+   "expect": {
+    "fen": "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+    "status": 0,
+    "result": 0,
+    "moveCount": 0,
+    "totalElapsed": 0,
+    "white": 600000,
+    "black": 600000,
+    "gamesPlayed": 1,
+    "moveTimes": [],
+    "sequence": 2
+   }
+  },
+  {
+   "name": "timestamp_regression_rejected",
+   "why": "ts below the model timestamp is rejected and leaves the model untouched",
+   "setup": null,
+   "steps": [
+    {
+     "ts": 5000,
+     "op": "move",
+     "uci": "e2e4"
+    },
+    {
+     "ts": 4000,
+     "op": "move",
+     "uci": "e7e5",
+     "expect": "regression"
+    },
+    {
+     "ts": 6000,
+     "op": "move",
+     "uci": "e7e5"
+    }
+   ],
+   "expect": {
+    "fen": "rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq e6 0 2",
+    "status": 0,
+    "result": 0,
+    "moveCount": 2,
+    "totalElapsed": 5000,
+    "white": 601000,
+    "black": 604000,
+    "gamesPlayed": 1,
+    "moveTimes": [
+     4000,
+     1000
+    ],
+    "sequence": 2
+   }
+  },
+  {
+   "name": "timestamp_too_large_rejected",
+   "why": "ts above the accepted ceiling is rejected",
+   "setup": null,
+   "steps": [
+    {
+     "ts": 2000,
+     "op": "move",
+     "uci": "e2e4"
+    },
+    {
+     "ts": 20000000000000,
+     "op": "move",
+     "uci": "e7e5",
+     "expect": "toolarge"
+    },
+    {
+     "ts": 3000,
+     "op": "move",
+     "uci": "e7e5"
+    }
+   ],
+   "expect": {
+    "fen": "rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq e6 0 2",
+    "status": 0,
+    "result": 0,
+    "moveCount": 2,
+    "totalElapsed": 2000,
+    "white": 604000,
+    "black": 604000,
+    "gamesPlayed": 1,
+    "moveTimes": [
+     1000,
+     1000
+    ],
+    "sequence": 2
+   }
+  },
+  {
+   "name": "wrong_model_rejected",
+   "why": "command for another model id is rejected",
+   "setup": null,
+   "steps": [
+    {
+     "ts": 2000,
+     "op": "move",
+     "uci": "e2e4",
+     "wrongModel": true,
+     "expect": "mismatch"
+    },
+    {
+     "ts": 2000,
+     "op": "move",
+     "uci": "e2e4"
+    }
+   ],
+   "expect": {
+    "fen": "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1",
+    "status": 0,
+    "result": 0,
+    "moveCount": 1,
+    "totalElapsed": 1000,
+    "white": 604000,
+    "black": 600000,
+    "gamesPlayed": 1,
+    "moveTimes": [
+     1000
+    ],
+    "sequence": 1
+   }
+  },
+  {
+   "name": "sequence_mismatch_rejected",
+   "why": "claimed sequence number must equal the executed count",
+   "setup": null,
+   "steps": [
+    {
+     "ts": 2000,
+     "op": "move",
+     "uci": "e2e4",
+     "seq": 5,
+     "expect": "seqmismatch"
+    },
+    {
+     "ts": 2000,
+     "op": "move",
+     "uci": "e2e4",
+     "seq": 0
+    },
+    {
+     "ts": 3000,
+     "op": "move",
+     "uci": "e7e5",
+     "seq": 1
+    }
+   ],
+   "expect": {
+    "fen": "rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq e6 0 2",
+    "status": 0,
+    "result": 0,
+    "moveCount": 2,
+    "totalElapsed": 2000,
+    "white": 604000,
+    "black": 604000,
+    "gamesPlayed": 1,
+    "moveTimes": [
+     1000,
+     1000
+    ],
+    "sequence": 2
+   }
+  },
+  {
+   "name": "setup_invalid_fen_fails",
+   "why": "invalid FEN is refused, position unchanged",
+   "setup": null,
+   "steps": [
+    {
+     "ts": 2000,
+     "op": "setup",
+     "fen": "not a fen",
+     "white": 1000,
+     "black": 1000,
+     "expect": "failed"
+    },
+    {
+     "ts": 2500,
+     "op": "setup",
+     "fen": "8/8/8/8/8/8/8/8 w - - 0 1",
+     "white": 1000,
+     "black": 1000,
+     "expect": "failed"
+    },
+    {
+     "ts": 3000,
+     "op": "move",
+     "uci": "e2e4"
+    }
+   ],
+   "expect": {
+    "fen": "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1",
+    "status": 0,
+    "result": 0,
+    "moveCount": 1,
+    "totalElapsed": 2000,
+    "white": 603000,
+    "black": 600000,
+    "gamesPlayed": 1,
+    "moveTimes": [
+     2000
+    ],
+    "sequence": 3
+   }
+  }
+ ]
+}

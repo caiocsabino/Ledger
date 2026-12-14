@@ -1,0 +1,785 @@
+// Chess with clocks. Single source of truth: translated to C++, Java and Python by generator/lrlgen.py.
+// Squares: index = rank * 8 + file (a1 = 0, h1 = 7, a8 = 56). Pieces: +white / -black, 1=P 2=N 3=B 4=R 5=Q 6=K.
+// Moves are ints: from + 64 * to + 4096 * promotionPieceType.
+// All times are milliseconds taken from command timestamps (the ledger timestamp unit).
+module chess;
+
+const int PAWN = 1;
+const int KNIGHT = 2;
+const int BISHOP = 3;
+const int ROOK = 4;
+const int QUEEN = 5;
+const int KING = 6;
+const int WHITE = 1;
+const int BLACK = -1;
+
+const int CASTLE_WK = 1;
+const int CASTLE_WQ = 2;
+const int CASTLE_BK = 4;
+const int CASTLE_BQ = 8;
+
+const int ST_ONGOING = 0;
+const int ST_CHECKMATE = 1;
+const int ST_STALEMATE = 2;
+const int ST_INSUFFICIENT = 3;
+const int ST_FIFTY = 4;
+const int ST_THREEFOLD = 5;
+const int ST_RESIGN = 6;
+const int ST_TIMEOUT = 7;
+
+const int RES_NONE = 0;
+const int RES_WHITE = 1;
+const int RES_BLACK = 2;
+const int RES_DRAW = 3;
+
+const string START_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+const string FILES = "abcdefgh";
+const string RANKS = "12345678";
+const string WHITE_CHARS = "PNBRQK";
+const string BLACK_CHARS = "pnbrqk";
+const string PROMO_CHARS = "nbrq";
+
+const list<int> DIR_DF = [1, -1, 0, 0, 1, 1, -1, -1];
+const list<int> DIR_DR = [0, 0, 1, -1, 1, -1, 1, -1];
+const list<int> KN_DF = [1, 2, 2, 1, -1, -2, -2, -1];
+const list<int> KN_DR = [2, 1, -1, -2, -2, -1, 1, 2];
+
+class Position {
+    list<int> board = new list<int>(64, 0);
+    int side = 1;
+    int castling = 0;
+    int epSquare = -1;
+    int halfmoveClock = 0;
+    int fullmoveNumber = 1;
+
+    // ---------------------------------------------------------------- helpers
+    static int fileOf(int sq) { return sq % 8; }
+    static int rankOf(int sq) { return sq / 8; }
+    static int squareOf(int file, int rank) { return rank * 8 + file; }
+    static bool onBoard(int file, int rank) { return file >= 0 && file < 8 && rank >= 0 && rank < 8; }
+    static int pieceType(int piece) { return abs(piece); }
+    static int colorOf(int piece) {
+        if (piece > 0) { return 1; }
+        if (piece < 0) { return -1; }
+        return 0;
+    }
+    static int makeMove(int from, int to, int promo) { return from + to * 64 + promo * 4096; }
+    static int moveFrom(int move) { return move % 64; }
+    static int moveTo(int move) { return (move / 64) % 64; }
+    static int movePromo(int move) { return move / 4096; }
+
+    static string moveToUci(int move) {
+        int f = moveFrom(move);
+        int t = moveTo(move);
+        int p = movePromo(move);
+        string s = substring(FILES, fileOf(f), fileOf(f) + 1) + substring(RANKS, rankOf(f), rankOf(f) + 1);
+        s = s + substring(FILES, fileOf(t), fileOf(t) + 1) + substring(RANKS, rankOf(t), rankOf(t) + 1);
+        if (p != 0) { s = s + substring(PROMO_CHARS, p - 2, p - 1); }
+        return s;
+    }
+
+    static void addPawnMove(list<int> moves, int from, int to, bool promotes) {
+        if (promotes) {
+            for p in 2..6 { moves.add(makeMove(from, to, p)); }
+        } else {
+            moves.add(makeMove(from, to, 0));
+        }
+    }
+
+    static int rightsAfterTouch(int rights, int sq) {
+        if (sq == 0) { return rights & 13; }
+        if (sq == 7) { return rights & 14; }
+        if (sq == 56) { return rights & 7; }
+        if (sq == 63) { return rights & 11; }
+        if (sq == 4) { return rights & 12; }
+        if (sq == 60) { return rights & 3; }
+        return rights;
+    }
+
+    static int pieceFromChar(int c) {
+        for i in 0..6 {
+            if (charCode(WHITE_CHARS, i) == c) { return i + 1; }
+            if (charCode(BLACK_CHARS, i) == c) { return -(i + 1); }
+        }
+        return 0;
+    }
+
+    static string fenField(string s, int index) {
+        int i = 0;
+        int n = len(s);
+        int current = 0;
+        while (current < index) {
+            while (i < n && charCode(s, i) != 32) { i += 1; }
+            while (i < n && charCode(s, i) == 32) { i += 1; }
+            current += 1;
+        }
+        int start = i;
+        while (i < n && charCode(s, i) != 32) { i += 1; }
+        return substring(s, start, i);
+    }
+
+    static int parseInt(string s) {
+        int n = len(s);
+        if (n == 0 || n > 6) { return -1; }
+        int v = 0;
+        for i in 0..n {
+            int c = charCode(s, i);
+            if (c < 48 || c > 57) { return -1; }
+            v = v * 10 + (c - 48);
+        }
+        return v;
+    }
+
+    static Position start() {
+        Position p = new Position();
+        p.setFen(START_FEN);
+        return p;
+    }
+
+    // ---------------------------------------------------------------- queries
+    const int pieceAt(int sq) { return board[sq]; }
+    const int sideToMove() { return side; }
+    const int castlingRights() { return castling; }
+    const int enPassantSquare() { return epSquare; }
+    const int halfmove() { return halfmoveClock; }
+    const int fullmove() { return fullmoveNumber; }
+
+    const int kingSquare(int color) {
+        for sq in 0..64 {
+            if (board[sq] == color * KING) { return sq; }
+        }
+        return -1;
+    }
+
+    const bool isAttacked(int sq, int by) {
+        int f = fileOf(sq);
+        int r = rankOf(sq);
+        int pr = r - by;
+        for d in 0..2 {
+            int pf = f + (d * 2 - 1);
+            if (onBoard(pf, pr) && board[squareOf(pf, pr)] == by * PAWN) { return true; }
+        }
+        for i in 0..8 {
+            int nf = f + KN_DF[i];
+            int nr = r + KN_DR[i];
+            if (onBoard(nf, nr) && board[squareOf(nf, nr)] == by * KNIGHT) { return true; }
+            int kf = f + DIR_DF[i];
+            int kr = r + DIR_DR[i];
+            if (onBoard(kf, kr) && board[squareOf(kf, kr)] == by * KING) { return true; }
+        }
+        for i in 0..8 {
+            int cf = f + DIR_DF[i];
+            int cr = r + DIR_DR[i];
+            while (onBoard(cf, cr)) {
+                int p = board[squareOf(cf, cr)];
+                if (p != 0) {
+                    if (p == by * QUEEN) { return true; }
+                    if (i < 4 && p == by * ROOK) { return true; }
+                    if (i >= 4 && p == by * BISHOP) { return true; }
+                    break;
+                }
+                cf += DIR_DF[i];
+                cr += DIR_DR[i];
+            }
+        }
+        return false;
+    }
+
+    const bool inCheck(int color) {
+        int k = kingSquare(color);
+        return k >= 0 && isAttacked(k, -color);
+    }
+
+    const list<int> pseudoMoves() {
+        list<int> moves = new list<int>();
+        for sq in 0..64 {
+            int p = board[sq];
+            if (p == 0 || colorOf(p) != side) { continue; }
+            int t = pieceType(p);
+            int f = fileOf(sq);
+            int r = rankOf(sq);
+            if (t == PAWN) {
+                int fwd = r + side;
+                int startRank = side == 1 ? 1 : 6;
+                int promoRank = side == 1 ? 7 : 0;
+                if (onBoard(f, fwd) && board[squareOf(f, fwd)] == 0) {
+                    addPawnMove(moves, sq, squareOf(f, fwd), fwd == promoRank);
+                    if (r == startRank && board[squareOf(f, r + 2 * side)] == 0) {
+                        moves.add(makeMove(sq, squareOf(f, r + 2 * side), 0));
+                    }
+                }
+                for d in 0..2 {
+                    int cf = f + (d * 2 - 1);
+                    if (onBoard(cf, fwd)) {
+                        int target = squareOf(cf, fwd);
+                        int q = board[target];
+                        if (q != 0 && colorOf(q) == -side) {
+                            addPawnMove(moves, sq, target, fwd == promoRank);
+                        } else if (q == 0 && target == epSquare) {
+                            moves.add(makeMove(sq, target, 0));
+                        }
+                    }
+                }
+            } else if (t == KNIGHT) {
+                for i in 0..8 {
+                    int nf = f + KN_DF[i];
+                    int nr = r + KN_DR[i];
+                    if (onBoard(nf, nr)) {
+                        int q = board[squareOf(nf, nr)];
+                        if (q == 0 || colorOf(q) == -side) { moves.add(makeMove(sq, squareOf(nf, nr), 0)); }
+                    }
+                }
+            } else if (t == KING) {
+                for i in 0..8 {
+                    int kf = f + DIR_DF[i];
+                    int kr = r + DIR_DR[i];
+                    if (onBoard(kf, kr)) {
+                        int q = board[squareOf(kf, kr)];
+                        if (q == 0 || colorOf(q) == -side) { moves.add(makeMove(sq, squareOf(kf, kr), 0)); }
+                    }
+                }
+                int base = side == 1 ? 0 : 56;
+                if (sq == base + 4 && !isAttacked(sq, -side)) {
+                    int kRight = side == 1 ? CASTLE_WK : CASTLE_BK;
+                    int qRight = side == 1 ? CASTLE_WQ : CASTLE_BQ;
+                    if ((castling & kRight) != 0 && board[base + 5] == 0 && board[base + 6] == 0 && board[base + 7] == side * ROOK
+                        && !isAttacked(base + 5, -side) && !isAttacked(base + 6, -side)) {
+                        moves.add(makeMove(sq, base + 6, 0));
+                    }
+                    if ((castling & qRight) != 0 && board[base + 3] == 0 && board[base + 2] == 0 && board[base + 1] == 0 && board[base] == side * ROOK
+                        && !isAttacked(base + 3, -side) && !isAttacked(base + 2, -side)) {
+                        moves.add(makeMove(sq, base + 2, 0));
+                    }
+                }
+            } else {
+                int lo = t == BISHOP ? 4 : 0;
+                int hi = t == ROOK ? 4 : 8;
+                for i in lo..hi {
+                    int cf = f + DIR_DF[i];
+                    int cr = r + DIR_DR[i];
+                    while (onBoard(cf, cr)) {
+                        int q = board[squareOf(cf, cr)];
+                        if (q == 0) {
+                            moves.add(makeMove(sq, squareOf(cf, cr), 0));
+                        } else {
+                            if (colorOf(q) == -side) { moves.add(makeMove(sq, squareOf(cf, cr), 0)); }
+                            break;
+                        }
+                        cf += DIR_DF[i];
+                        cr += DIR_DR[i];
+                    }
+                }
+            }
+        }
+        return moves;
+    }
+
+    const list<int> legalMoves() {
+        list<int> result = new list<int>();
+        list<int> pseudo = pseudoMoves();
+        for i in 0..pseudo.size() {
+            Position p = copy();
+            p.applyMove(pseudo[i]);
+            if (!p.inCheck(side)) { result.add(pseudo[i]); }
+        }
+        return result;
+    }
+
+    const bool isLegal(int move) {
+        list<int> moves = legalMoves();
+        for i in 0..moves.size() {
+            if (moves[i] == move) { return true; }
+        }
+        return false;
+    }
+
+    // piece captured by a (legal) move, including en passant; 0 when none
+    const int capturedBy(int move) {
+        int from = moveFrom(move);
+        int to = moveTo(move);
+        int target = board[to];
+        if (target == 0 && pieceType(board[from]) == PAWN && fileOf(from) != fileOf(to)) {
+            return board[squareOf(fileOf(to), rankOf(from))];
+        }
+        return target;
+    }
+
+    const int parseUci(string s) {
+        int n = len(s);
+        if (n != 4 && n != 5) { return -1; }
+        int ff = charCode(s, 0) - 97;
+        int fr = charCode(s, 1) - 49;
+        int tf = charCode(s, 2) - 97;
+        int tr = charCode(s, 3) - 49;
+        if (!onBoard(ff, fr) || !onBoard(tf, tr)) { return -1; }
+        int promo = 0;
+        if (n == 5) {
+            int c = charCode(s, 4);
+            for i in 0..4 {
+                if (charCode(PROMO_CHARS, i) == c) { promo = i + 2; }
+            }
+            if (promo == 0) { return -1; }
+        }
+        int move = makeMove(squareOf(ff, fr), squareOf(tf, tr), promo);
+        if (isLegal(move)) { return move; }
+        return -1;
+    }
+
+    const bool canMate(int color) {
+        int minors = 0;
+        for sq in 0..64 {
+            int p = board[sq];
+            if (colorOf(p) == color) {
+                int t = pieceType(p);
+                if (t == PAWN || t == ROOK || t == QUEEN) { return true; }
+                if (t == KNIGHT || t == BISHOP) { minors += 1; }
+            }
+        }
+        return minors >= 2;
+    }
+
+    const bool insufficientMaterial() {
+        int knights = 0;
+        int bishops = 0;
+        int bishopColors = 0;
+        for sq in 0..64 {
+            int t = pieceType(board[sq]);
+            if (t == PAWN || t == ROOK || t == QUEEN) { return false; }
+            if (t == KNIGHT) { knights += 1; }
+            if (t == BISHOP) {
+                bishops += 1;
+                bishopColors = bishopColors | (((fileOf(sq) + rankOf(sq)) % 2) + 1);
+            }
+        }
+        if (knights == 0 && bishops == 0) { return true; }
+        if (knights == 1 && bishops == 0) { return true; }
+        if (knights == 0 && (bishopColors == 1 || bishopColors == 2)) { return true; }
+        return false;
+    }
+
+    const string placementFen() {
+        string s = "";
+        for i in 0..8 {
+            int r = 7 - i;
+            int empty = 0;
+            for f in 0..8 {
+                int p = board[squareOf(f, r)];
+                if (p == 0) {
+                    empty += 1;
+                } else {
+                    if (empty > 0) { s = s + str(empty); empty = 0; }
+                    int t = pieceType(p);
+                    if (p > 0) { s = s + substring(WHITE_CHARS, t - 1, t); } else { s = s + substring(BLACK_CHARS, t - 1, t); }
+                }
+            }
+            if (empty > 0) { s = s + str(empty); }
+            if (r > 0) { s = s + "/"; }
+        }
+        return s;
+    }
+
+    const string castlingText() {
+        string s = "";
+        if ((castling & CASTLE_WK) != 0) { s = s + "K"; }
+        if ((castling & CASTLE_WQ) != 0) { s = s + "Q"; }
+        if ((castling & CASTLE_BK) != 0) { s = s + "k"; }
+        if ((castling & CASTLE_BQ) != 0) { s = s + "q"; }
+        if (len(s) == 0) { return "-"; }
+        return s;
+    }
+
+    const string epText() {
+        if (epSquare < 0) { return "-"; }
+        return substring(FILES, fileOf(epSquare), fileOf(epSquare) + 1) + substring(RANKS, rankOf(epSquare), rankOf(epSquare) + 1);
+    }
+
+    const string toFen() {
+        string sideText = side == 1 ? "w" : "b";
+        return placementFen() + " " + sideText + " " + castlingText() + " " + epText() + " " + str(halfmoveClock) + " " + str(fullmoveNumber);
+    }
+
+    // en passant only counts for repetition when a legal en passant capture exists
+    const bool epRelevant() {
+        if (epSquare < 0) { return false; }
+        list<int> moves = legalMoves();
+        for i in 0..moves.size() {
+            int from = moveFrom(moves[i]);
+            if (moveTo(moves[i]) == epSquare && pieceType(board[from]) == PAWN) { return true; }
+        }
+        return false;
+    }
+
+    const string positionKey() {
+        string sideText = side == 1 ? "w" : "b";
+        string ep = "-";
+        if (epRelevant()) { ep = epText(); }
+        return placementFen() + " " + sideText + " " + castlingText() + " " + ep;
+    }
+
+    const long perft(int depth) {
+        if (depth == 0) { return 1L; }
+        list<int> moves = legalMoves();
+        if (depth == 1) { return toLong(moves.size()); }
+        long total = 0L;
+        for i in 0..moves.size() {
+            Position p = copy();
+            p.applyMove(moves[i]);
+            total += p.perft(depth - 1);
+        }
+        return total;
+    }
+
+    // ---------------------------------------------------------------- mutation
+    // Applies a pseudo-legal move for the side to move.
+    void applyMove(int move) {
+        int from = moveFrom(move);
+        int to = moveTo(move);
+        int promo = movePromo(move);
+        int piece = board[from];
+        int t = pieceType(piece);
+        int captured = board[to];
+        bool isPawn = t == PAWN;
+        if (isPawn && captured == 0 && fileOf(from) != fileOf(to)) {
+            int victim = squareOf(fileOf(to), rankOf(from));
+            captured = board[victim];
+            board[victim] = 0;
+        }
+        board[to] = piece;
+        board[from] = 0;
+        if (promo != 0) { board[to] = side * promo; }
+        if (t == KING && abs(to - from) == 2) {
+            int base = rankOf(from) * 8;
+            if (to > from) {
+                board[base + 5] = board[base + 7];
+                board[base + 7] = 0;
+            } else {
+                board[base + 3] = board[base];
+                board[base] = 0;
+            }
+        }
+        castling = rightsAfterTouch(castling, from);
+        castling = rightsAfterTouch(castling, to);
+        epSquare = -1;
+        if (isPawn && abs(to - from) == 16) { epSquare = (from + to) / 2; }
+        if (isPawn || captured != 0) { halfmoveClock = 0; } else { halfmoveClock += 1; }
+        if (side == -1) { fullmoveNumber += 1; }
+        side = -side;
+    }
+
+    // Returns false (and leaves the position untouched) when the FEN is invalid.
+    bool setFen(string fen) {
+        list<int> nb = new list<int>(64, 0);
+        int n = len(fen);
+        int i = 0;
+        int f = 0;
+        int r = 7;
+        while (i < n && charCode(fen, i) != 32) {
+            int c = charCode(fen, i);
+            if (c == 47) {
+                if (f != 8 || r == 0) { return false; }
+                r -= 1;
+                f = 0;
+            } else if (c >= 49 && c <= 56) {
+                f += c - 48;
+                if (f > 8) { return false; }
+            } else {
+                int piece = pieceFromChar(c);
+                if (piece == 0 || f >= 8) { return false; }
+                nb[squareOf(f, r)] = piece;
+                f += 1;
+            }
+            i += 1;
+        }
+        if (r != 0 || f != 8) { return false; }
+        string sideText = fenField(fen, 1);
+        int newSide = 0;
+        if (sideText == "w") { newSide = 1; }
+        if (sideText == "b") { newSide = -1; }
+        if (newSide == 0) { return false; }
+        string rightsText = fenField(fen, 2);
+        int rights = 0;
+        for k in 0..len(rightsText) {
+            int c = charCode(rightsText, k);
+            if (c == 75) { rights = rights | CASTLE_WK; }
+            else if (c == 81) { rights = rights | CASTLE_WQ; }
+            else if (c == 107) { rights = rights | CASTLE_BK; }
+            else if (c == 113) { rights = rights | CASTLE_BQ; }
+            else if (c != 45) { return false; }
+        }
+        string epField = fenField(fen, 3);
+        int ep = -1;
+        if (epField != "-") {
+            if (len(epField) != 2) { return false; }
+            int ef = charCode(epField, 0) - 97;
+            int er = charCode(epField, 1) - 49;
+            if (!onBoard(ef, er)) { return false; }
+            ep = squareOf(ef, er);
+        }
+        int half = parseInt(fenField(fen, 4));
+        int full = parseInt(fenField(fen, 5));
+        if (half < 0 || full < 1) { return false; }
+        int whiteKings = 0;
+        int blackKings = 0;
+        for sq in 0..64 {
+            if (nb[sq] == KING) { whiteKings += 1; }
+            if (nb[sq] == -KING) { blackKings += 1; }
+            if (pieceType(nb[sq]) == PAWN && (rankOf(sq) == 0 || rankOf(sq) == 7)) { return false; }
+        }
+        if (whiteKings != 1 || blackKings != 1) { return false; }
+        Position candidate = new Position();
+        candidate.board = nb.copy();
+        candidate.side = newSide;
+        candidate.castling = rights;
+        candidate.epSquare = ep;
+        candidate.halfmoveClock = half;
+        candidate.fullmoveNumber = full;
+        if (candidate.inCheck(-newSide)) { return false; }
+        board = candidate.board.copy();
+        side = newSide;
+        castling = rights;
+        epSquare = ep;
+        halfmoveClock = half;
+        fullmoveNumber = full;
+        return true;
+    }
+}
+
+notification MoveMade {
+    int move;
+    int piece;
+    int captured;
+    bool check;
+    long spentMs;
+    long whiteClock;
+    long blackClock;
+}
+
+notification GameEnded {
+    int status;
+    int result;
+    long totalElapsedMs;
+}
+
+notification NewGameStarted {
+    long baseMs;
+    long incrementMs;
+}
+
+model ChessModel {
+    Position pos = new Position();
+    list<string> keys = new list<string>();
+    list<int> moves = new list<int>();
+    list<long> moveTimes = new list<long>();
+    int status = 0;
+    int result = 0;
+    long whiteClock = 0L;
+    long blackClock = 0L;
+    long increment = 0L;
+    long lastTimestamp = 0L;
+    long turnStart = 0L;
+    long startTimestamp = 0L;
+    long totalElapsed = 0L;
+    int gamesPlayed = 0;
+
+    // ---------------------------------------------------------------- read-only API (what visuals may call)
+    const int pieceAt(int sq) { return pos.pieceAt(sq); }
+    const int sideToMove() { return pos.sideToMove(); }
+    const int castlingRights() { return pos.castlingRights(); }
+    const int getStatus() { return status; }
+    const int getResult() { return result; }
+    const bool isGameOver() { return status != ST_ONGOING; }
+    const int getMoveCount() { return moves.size(); }
+    const int getMove(int index) { return moves[index]; }
+    const long getMoveTime(int index) { return moveTimes[index]; }
+    const long getTotalElapsed() { return totalElapsed; }
+    const long getLastTimestamp() { return lastTimestamp; }
+    const long getIncrement() { return increment; }
+    const int getGamesPlayed() { return gamesPlayed; }
+    const string fen() { return pos.toFen(); }
+    const bool isInCheck() { return pos.inCheck(pos.sideToMove()); }
+    const list<int> legalMoves() { return pos.legalMoves(); }
+    const bool isLegal(int move) { return pos.isLegal(move); }
+    const int parseUci(string text) { return pos.parseUci(text); }
+    const long clockOf(int color) { return color == WHITE ? whiteClock : blackClock; }
+
+    // What a clock display should show at wall time `now` (time since the last command is charged to the side to move).
+    const long remainingTime(int color, long now) {
+        long c = clockOf(color);
+        if (status == ST_ONGOING && color == pos.sideToMove()) {
+            c -= deltaSince(now);
+        }
+        if (c < 0L) { return 0L; }
+        return c;
+    }
+
+    // Time elapsed since the last processed command; never negative.
+    const long deltaSince(long timestamp) {
+        long d = timestamp - lastTimestamp;
+        if (d < 0L) { return 0L; }
+        return d;
+    }
+
+    const bool flagged(long timestamp) {
+        return deltaSince(timestamp) >= clockOf(pos.sideToMove());
+    }
+
+    // ---------------------------------------------------------------- rules (called by commands only)
+    void initialSetup(long timestamp) {
+        startNewGame(timestamp, 600000L, 5000L);
+    }
+
+    bool startNewGame(long timestamp, long baseMs, long incrementMs) {
+        if (baseMs < 1000L || baseMs > 86400000L || incrementMs < 0L || incrementMs > 600000L) { return false; }
+        pos = Position.start();
+        keys.clear();
+        keys.add(pos.positionKey());
+        moves.clear();
+        moveTimes.clear();
+        status = ST_ONGOING;
+        result = RES_NONE;
+        whiteClock = baseMs;
+        blackClock = baseMs;
+        increment = incrementMs;
+        startTimestamp = timestamp;
+        lastTimestamp = timestamp;
+        turnStart = timestamp;
+        totalElapsed = 0L;
+        gamesPlayed += 1;
+        notify(new NewGameStarted(baseMs, incrementMs));
+        return true;
+    }
+
+    void chargeTime(long timestamp) {
+        long d = deltaSince(timestamp);
+        if (pos.sideToMove() == WHITE) { whiteClock -= d; } else { blackClock -= d; }
+        lastTimestamp = max(lastTimestamp, timestamp);
+        totalElapsed = lastTimestamp - startTimestamp;
+    }
+
+    void endGame(int newStatus, int newResult, long timestamp) {
+        status = newStatus;
+        result = newResult;
+        lastTimestamp = max(lastTimestamp, timestamp);
+        totalElapsed = lastTimestamp - startTimestamp;
+        notify(new GameEnded(newStatus, newResult, totalElapsed));
+    }
+
+    void flagFall(long timestamp) {
+        int loser = pos.sideToMove();
+        if (loser == WHITE) { whiteClock = 0L; } else { blackClock = 0L; }
+        if (pos.canMate(-loser)) {
+            endGame(ST_TIMEOUT, loser == WHITE ? RES_BLACK : RES_WHITE, timestamp);
+        } else {
+            endGame(ST_TIMEOUT, RES_DRAW, timestamp);
+        }
+    }
+
+    void evaluateEnd(long timestamp, bool check) {
+        list<int> replies = pos.legalMoves();
+        if (replies.size() == 0) {
+            if (check) {
+                endGame(ST_CHECKMATE, pos.sideToMove() == WHITE ? RES_BLACK : RES_WHITE, timestamp);
+            } else {
+                endGame(ST_STALEMATE, RES_DRAW, timestamp);
+            }
+            return;
+        }
+        if (pos.insufficientMaterial()) { endGame(ST_INSUFFICIENT, RES_DRAW, timestamp); return; }
+        if (pos.halfmove() >= 100) { endGame(ST_FIFTY, RES_DRAW, timestamp); return; }
+        int repeats = 0;
+        string last = keys[keys.size() - 1];
+        for i in 0..keys.size() {
+            if (keys[i] == last) { repeats += 1; }
+        }
+        if (repeats >= 3) { endGame(ST_THREEFOLD, RES_DRAW, timestamp); }
+    }
+
+    // Commands that return false never modify the model.
+    bool playMove(int move, long timestamp) {
+        if (status != ST_ONGOING) { return false; }
+        if (flagged(timestamp)) { flagFall(timestamp); return true; }
+        if (!pos.isLegal(move)) { return false; }
+        long spent = max(0L, timestamp - turnStart);
+        int mover = pos.sideToMove();
+        int piece = pos.pieceAt(Position.moveFrom(move));
+        int captured = pos.capturedBy(move);
+        chargeTime(timestamp);
+        if (mover == WHITE) { whiteClock += increment; } else { blackClock += increment; }
+        pos.applyMove(move);
+        moves.add(move);
+        moveTimes.add(spent);
+        turnStart = lastTimestamp;
+        keys.add(pos.positionKey());
+        bool check = pos.inCheck(pos.sideToMove());
+        notify(new MoveMade(move, piece, captured, check, spent, whiteClock, blackClock));
+        evaluateEnd(timestamp, check);
+        return true;
+    }
+
+    bool resign(int color, long timestamp) {
+        if (status != ST_ONGOING) { return false; }
+        if (color != WHITE && color != BLACK) { return false; }
+        if (flagged(timestamp)) { flagFall(timestamp); return true; }
+        chargeTime(timestamp);
+        endGame(ST_RESIGN, color == WHITE ? RES_BLACK : RES_WHITE, timestamp);
+        return true;
+    }
+
+    // Lets time pass without a move: charges the clock and may end the game on time.
+    bool tick(long timestamp) {
+        if (status != ST_ONGOING) { return false; }
+        if (flagged(timestamp)) { flagFall(timestamp); return true; }
+        chargeTime(timestamp);
+        return true;
+    }
+
+    // Test / debug helper (only reachable through a cheat command).
+    bool setupPosition(string fen, long whiteMs, long blackMs, long timestamp) {
+        if (whiteMs < 1L || blackMs < 1L) { return false; }
+        Position p = new Position();
+        if (!p.setFen(fen)) { return false; }
+        pos = p.copy();
+        keys.clear();
+        keys.add(pos.positionKey());
+        moves.clear();
+        moveTimes.clear();
+        status = ST_ONGOING;
+        result = RES_NONE;
+        whiteClock = whiteMs;
+        blackClock = blackMs;
+        startTimestamp = timestamp;
+        lastTimestamp = timestamp;
+        turnStart = timestamp;
+        totalElapsed = 0L;
+        gamesPlayed += 1;
+        evaluateEnd(timestamp, pos.inCheck(pos.sideToMove()));
+        return true;
+    }
+}
+
+command MoveCommand {
+    int move;
+    bool execute(ChessModel model, long timestamp, long sequence) { return model.playMove(move, timestamp); }
+}
+
+command ResignCommand {
+    int color;
+    bool execute(ChessModel model, long timestamp, long sequence) { return model.resign(color, timestamp); }
+}
+
+command TickCommand {
+    bool execute(ChessModel model, long timestamp, long sequence) { return model.tick(timestamp); }
+}
+
+command NewGameCommand {
+    long baseMs;
+    long incrementMs;
+    bool execute(ChessModel model, long timestamp, long sequence) { return model.startNewGame(timestamp, baseMs, incrementMs); }
+}
+
+cheat command SetupPositionCommand {
+    string fen;
+    long whiteMs;
+    long blackMs;
+    bool execute(ChessModel model, long timestamp, long sequence) { return model.setupPosition(fen, whiteMs, blackMs, timestamp); }
+}
