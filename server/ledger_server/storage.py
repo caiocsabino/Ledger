@@ -70,7 +70,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     player_id    INTEGER NOT NULL,
     token_hash   TEXT NOT NULL UNIQUE,
     label        TEXT NOT NULL DEFAULT '',  -- what the client calls the device ("Desktop", "iPhone")
-    origin       TEXT NOT NULL,             -- created | login:<provider> | recovery | migrated
+    origin       TEXT NOT NULL,             -- created | login:<provider> | recovery
     created_at   REAL NOT NULL,
     last_seen_at REAL NOT NULL,
     revoked_at   REAL                       -- set: the token no longer works
@@ -136,19 +136,6 @@ class Storage:
         self.path = path
         self.local = threading.local()
         self._db().conn.executescript(SCHEMA)
-        self._migrate()
-
-    def _migrate(self):
-        """Databases from before sessions kept one token per player in players.token_hash: it becomes a session."""
-        if "session_id" not in [r["name"] for r in self._db().conn.execute("PRAGMA table_info(syncs)")]:
-            self._db().conn.execute("ALTER TABLE syncs ADD COLUMN session_id INTEGER")
-        columns = [r["name"] for r in self._db().conn.execute("PRAGMA table_info(players)")]
-        if "token_hash" not in columns:
-            return
-        with self._db() as db:
-            db.execute("INSERT OR IGNORE INTO sessions (player_id, token_hash, origin, created_at, last_seen_at)"
-                       " SELECT id, token_hash, 'migrated', created_at, updated_at FROM players WHERE token_hash != ''")
-            db.execute("ALTER TABLE players DROP COLUMN token_hash")
 
     def _db(self):
         if not hasattr(self.local, "db"):

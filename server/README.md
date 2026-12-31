@@ -178,10 +178,8 @@ A game provides `logic/player.h` with a `PlayerModel` (derived from `LedgerPlaye
 * SQLite (`storage.py`) is the source of truth: `players` (state text, its hash, versions, flag),
   `command_batches` (every accepted command, kept forever: one zlib-compressed JSON array per accepted sync,
   about 9x smaller), `syncs` (every batch; a desync keeps the commands and both states, compressed), `matches`
-  (players, versions, the server's copy of the match, result) and `match_moves` (every accepted move by ply).
+  (players, versions, the server's copy of the match, result), `match_moves` (every accepted move by ply),
   `sessions` (one token hash per device), `identities` (provider + subject -> player) and `admin_actions`.
-  The schema changed when match moves were added: a database from before that must be deleted. A database from
-  before sessions is migrated when the server starts (each player's token becomes a session).
   A sync is stored only if the player's sequence number is still the one it started from.
 * Redis (`cache.py`): one sync at a time per player, a cache of verified states, the matchmaking queue and the
   inboxes (one matchmaking queue per logic + data version; one message stream per player with a cursor per
@@ -208,7 +206,7 @@ built here and in the container give the same states.
   offline (the logic must still produce exactly those states) and through the server with the server's ids.
   `make_test_sample.py` makes it again.
 * `test_identity.py` (no Docker): Apple / Google ID tokens signed with a test key, accepted or refused for each
-  reason, and the migration of a database from before sessions.
+  reason.
 * `test_accounts.py`: identities, email codes, sign-in races, a player on two devices (both get every message,
   a device that was away reloads and is not flagged, a game finished on a device that never synced), signing
   devices out, admin recovery and identity changes with their audit log. The test server has

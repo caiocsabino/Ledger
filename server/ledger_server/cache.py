@@ -96,18 +96,17 @@ class Cache:
     # ---- messages for the clients ----
     # One stream per player, read by every device: each session has its own cursor, so a message reaches the
     # desktop and the phone alike (a list that one device pops would hide it from the other). Messages are only a
-    # wake-up: the content always comes from the match endpoints, so trimming old ones loses nothing. (The key is
-    # not "inbox": servers before this kept a list there, which expires by itself.)
+    # wake-up: the content always comes from the match endpoints, so trimming old ones loses nothing.
 
     INBOX_MAX, INBOX_TTL_S = 1000, 7 * 24 * 3600
 
     def push(self, player_id, message):
-        key = self._key("inbox-stream", player_id)
+        key = self._key("inbox", player_id)
         self.redis.xadd(key, {"m": json.dumps(message)}, maxlen=self.INBOX_MAX, approximate=True)
         self.redis.expire(key, self.INBOX_TTL_S)
 
     def _inbox_end(self, player_id):
-        last = self.redis.xrevrange(self._key("inbox-stream", player_id), count=1)
+        last = self.redis.xrevrange(self._key("inbox", player_id), count=1)
         return last[0][0] if last else "0-0"
 
     def start_inbox(self, player_id, session_id):
@@ -116,7 +115,7 @@ class Cache:
 
     def read_inbox(self, player_id, session_id, wait_s=0, after=None):
         """Messages after the session's cursor (or after `after`, a cursor the client kept), and the new cursor."""
-        key, cursor_key = self._key("inbox-stream", player_id), self._key("inbox-cursor", session_id)
+        key, cursor_key = self._key("inbox", player_id), self._key("inbox-cursor", session_id)
         cursor = after or self.redis.get(cursor_key) or self._inbox_end(player_id)
         kwargs = {"count": 100}
         if wait_s > 0:

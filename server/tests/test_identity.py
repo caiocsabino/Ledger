@@ -1,6 +1,5 @@
-"""Offline unit test (no Docker): ID token verification for Sign in with Apple / Google, and the migration of a
-database from before sessions. Tokens are signed here with a test key (the `cryptography` package), the server
-verifies them with its own RS256 code.
+"""Offline unit test (no Docker): ID token verification for Sign in with Apple / Google. Tokens are signed here
+with a test key (the `cryptography` package), the server verifies them with its own RS256 code.
 
     python test_identity.py
 """
@@ -9,9 +8,7 @@ import base64
 import hashlib
 import json
 import os
-import sqlite3
 import sys
-import tempfile
 import time
 
 from cryptography.hazmat.primitives import hashes
@@ -21,7 +18,6 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, ".."))
 
 from ledger_server.identity import IdentityError, Jwks, apple_provider, google_provider  # noqa: E402
-from ledger_server.storage import Storage, sha256  # noqa: E402
 
 FAILURES = []
 
@@ -93,40 +89,8 @@ def test_id_tokens():
     check("an unverified email is not kept", unverified.display is None)
 
 
-def test_migration():
-    print("-- migration of a database from before sessions")
-    path = os.path.join(tempfile.mkdtemp(), "old.sqlite3")
-    db = sqlite3.connect(path)
-    db.executescript("""
-CREATE TABLE players (id INTEGER PRIMARY KEY AUTOINCREMENT, token_hash TEXT NOT NULL, created_logic_version TEXT NOT NULL,
-    created_data_version TEXT NOT NULL, logic_version TEXT NOT NULL, data_version TEXT NOT NULL, assigned_data_version TEXT NOT NULL,
-    state TEXT NOT NULL, state_hash TEXT NOT NULL, seq INTEGER NOT NULL, flagged INTEGER NOT NULL DEFAULT 0, flag_reason TEXT,
-    created_at REAL NOT NULL, updated_at REAL NOT NULL);
-""")
-    db.execute("INSERT INTO players (token_hash, created_logic_version, created_data_version, logic_version, data_version,"
-               " assigned_data_version, state, state_hash, seq, created_at, updated_at)"
-               " VALUES (?, '1.0.0', 'd', '1.0.0', 'd', 'd', '{\"m_totalCommandsExecuted\":0}', '', 0, 1, 1)", (sha256("old-token"),))
-    db.commit()
-    db.close()
-
-    storage = Storage(path)
-    check("the old token still signs in", storage.authenticate(1, "old-token") is not None)
-    check("for its own player only", storage.authenticate(2, "old-token") is None)
-    check("a wrong token does not", storage.authenticate(1, "other") is None)
-    columns = [r[1] for r in sqlite3.connect(path).execute("PRAGMA table_info(players)")]
-    check("players.token_hash is gone", "token_hash" not in columns, columns)
-    check("a new player can be added after the migration", storage.reserve_player_id() == 2)
-    sessions = storage.sessions(1)
-    check("the migrated session is marked", [s["origin"] for s in sessions] == ["migrated"], sessions)
-    Storage(path)  # opening again changes nothing
-    check("migrating twice is harmless", len(storage.sessions(1)) == 1)
-    storage.revoke_sessions(1)
-    check("a revoked session no longer signs in", storage.authenticate(1, "old-token") is None)
-
-
 def main():
     test_id_tokens()
-    test_migration()
     print("\n" + (f"{len(FAILURES)} FAILED: {FAILURES}" if FAILURES else "ALL PASSED"))
     return 1 if FAILURES else 0
 
