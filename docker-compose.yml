@@ -1,0 +1,41 @@
+# Ledger game server + Redis.   docker compose up --build -d
+# End-to-end test against the real Redis (uses and empties Redis database 15, not the server's database 0):
+#     docker compose run --rm -e TEST_REDIS_URL=redis://redis:6379/15 server python tests/test_e2e.py
+services:
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  server:
+    build:
+      context: .
+      dockerfile: server/Dockerfile
+    depends_on:
+      redis:
+        condition: service_healthy
+    ports:
+      - "8080:8080"
+    environment:
+      REDIS_URL: redis://redis:6379/0
+      # A/B test of the data new players get, for example "2026_12_28:50,2026_12_29:50" (default: the newest data)
+      LEDGER_NEW_PLAYER_DATA: ${LEDGER_NEW_PLAYER_DATA:-}
+      # logic version for new players (default: the latest)
+      LEDGER_NEW_PLAYER_LOGIC: ${LEDGER_NEW_PLAYER_LOGIC:-}
+      LEDGER_WORKERS_PER_BINARY: ${LEDGER_WORKERS_PER_BINARY:-2}
+      LEDGER_MAX_CLOCK_SKEW: ${LEDGER_MAX_CLOCK_SKEW:-300}
+    volumes:
+      - server-data:/data          # SQLite database and the compiled binaries
+      - ./chess:/app/chess:ro      # logic and data versions: add a folder and restart the server
+    restart: unless-stopped
+
+volumes:
+  redis-data:
+  server-data:

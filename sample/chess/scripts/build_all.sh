@@ -28,7 +28,7 @@ if has cpp; then
   echo "== c++ ($CXX) against the ledger framework in cpp/"
   mkdir -p "$CPP_BIN"
   FLAGS=(-std=c++17 -O2 -w -pthread -I"$LEDGER_CPP/include" -I"$LEDGER_CPP/lrl" -I"$CPP2JSON" -I"$BUILD/cpp")
-  SRCS=("$LEDGER_CPP"/src/*.cpp)
+  SRCS=("$LEDGER_CPP"/src/Ledger*.cpp "$LEDGER_CPP"/src/MiniHttp.cpp)  # not main.cpp: that is the server's game binary
   for t in server_main:chess_server client_main:chess_client rules_test:rules_test; do
     "$CXX" "${FLAGS[@]}" "$CHESS_DIR/cpp/${t%%:*}.cpp" "${SRCS[@]}" -o "$CPP_BIN/${t##*:}" &
   done

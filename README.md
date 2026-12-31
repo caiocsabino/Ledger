@@ -17,13 +17,18 @@ server and replayed there to reproduce the exact same state on any machine.
 cpp/                    C++ framework
   include/ledger/         LedgerModel, LedgerCommand, LedgerManager, LedgerNotification(Listener),
                           LedgerJson (cpp2json glue), DeterministicFixed / DeterministicExpression / DeterministicRandom,
-                          MiniHttp (small HTTP server/client used by the samples)
-  src/                    their implementation
+                          MiniHttp (small HTTP server/client used by the samples),
+                          LedgerPlayerModel (player state with its logic/data versions), LedgerCommandRegistry
+  src/                    their implementation, plus the game binary the server builds for each version:
+                          main.cpp, SelectDataAndVersionCommand.h (common to all games), LineSocket (unix socket)
   lrl/                    runtime for C++ code generated from LRL (lrl_runtime.h, lrl_sync.h: server session, server, client)
 java/src/               Java port of the ledger (ledger/) and sync/server/HTTP layer (sync/)
 python/                 Python port of the ledger, sync/server and HTTP layer
 generator/              LRL (Ledger Rules Language) -> C++ / Java / Python code generator; see generator/README.md
 externals/cpp2json      JSON serialisation for the C++ framework (git submodule)
+chess/                  the live chess game: logic/<version>/ (player.h, chess.h) and data/<id>/ (chessData.h)
+server/                 Python game server (SQLite + Redis, Docker): builds one binary per logic x data version,
+                        verifies client syncs, matchmaking and move relay; see server/README.md
 sample/
   sandbox/                hand-written C++ game model + commands, sync server and console client, stress/exploit tests,
                           compile-time access tests, fixed-point and random-number determinism tests (FINDINGS.md)
@@ -41,9 +46,12 @@ cd sample/sandbox && make test                # C++ framework: stress, exploit, 
 make demo                                     # server + clients over HTTP, including a tampered client
 
 cd sample/chess && scripts/test_all.sh        # LRL: generate, build and test C++/Java/Python, conformance, 3x3 client/server matrix
+
+docker compose up --build                     # the game server for chess/ with Redis, on port 8080
 ```
 
-Requirements: a C++17 compiler (clang++ or g++), python3 >= 3.9, and for the Java parts a JDK 17.
+Requirements: a C++17 compiler (clang++ or g++), python3 >= 3.9, and for the Java parts a JDK 17. The server needs Docker,
+or python3 with `redis` and a Redis server.
 
 ## Writing a C++ game directly on the framework
 

@@ -7,7 +7,8 @@ CXXFLAGS := -std=c++17 -O1 -g -Wall -Wno-deprecated-copy -pthread \
             -I$(LEDGER)/include -I$(CPP2JSON) -IShared
 BUILD    := build
 
-LEDGER_SRC := $(wildcard $(LEDGER)/src/*.cpp)
+# the framework library: main.cpp and LineSocket.cpp belong to the game binaries the server builds
+LEDGER_SRC := $(filter-out %/main.cpp %/LineSocket.cpp,$(wildcard $(LEDGER)/src/*.cpp))
 SHARED_SRC := $(wildcard Shared/*.cpp)
 OBJS := $(patsubst %.cpp,$(BUILD)/%.o,$(notdir $(LEDGER_SRC) $(SHARED_SRC)))
 HEADERS := $(wildcard $(LEDGER)/include/ledger/*.h) $(wildcard Shared/*.h) $(CPP2JSON)/cpp2json.h
