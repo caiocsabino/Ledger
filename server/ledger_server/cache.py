@@ -1,4 +1,4 @@
-"""Redis: per-player sync locks, a cache of verified states, the matchmaking queue and each player's inbox.
+"""Redis: per-player sync locks, a cache of verified states, the matchmaking queue, each player's inbox and email codes.
 
 Redis is never the only copy of a player's state: SQLite is the source of truth."""
 
@@ -93,22 +93,42 @@ class Cache:
         """True the first time this request id is seen: a request resent after a lost reply is done only once."""
         return bool(self.redis.set(self._key("request", player_id, request_id), "1", nx=True, ex=ttl_s))
 
-    # ---- messages for the clients (kept until they read them) ----
+    # ---- messages for the clients ----
+    # One stream per player, read by every device: each session has its own cursor, so a message reaches the
+    # desktop and the phone alike (a list that one device pops would hide it from the other). Messages are only a
+    # wake-up: the content always comes from the match endpoints, so trimming old ones loses nothing. (The key is
+    # not "inbox": servers before this kept a list there, which expires by itself.)
+
+    INBOX_MAX, INBOX_TTL_S = 1000, 7 * 24 * 3600
 
     def push(self, player_id, message):
-        key = self._key("inbox", player_id)
-        self.redis.rpush(key, json.dumps(message))
-        self.redis.expire(key, 7 * 24 * 3600)
+        key = self._key("inbox-stream", player_id)
+        self.redis.xadd(key, {"m": json.dumps(message)}, maxlen=self.INBOX_MAX, approximate=True)
+        self.redis.expire(key, self.INBOX_TTL_S)
 
-    def pop_all(self, player_id, wait_s=0):
-        key = self._key("inbox", player_id)
-        messages = []
+    def _inbox_end(self, player_id):
+        last = self.redis.xrevrange(self._key("inbox-stream", player_id), count=1)
+        return last[0][0] if last else "0-0"
+
+    def start_inbox(self, player_id, session_id):
+        """A new session reads the messages from now on (it catches up from the match endpoints, not old messages)."""
+        self.redis.set(self._key("inbox-cursor", session_id), self._inbox_end(player_id), ex=self.INBOX_TTL_S)
+
+    def read_inbox(self, player_id, session_id, wait_s=0, after=None):
+        """Messages after the session's cursor (or after `after`, a cursor the client kept), and the new cursor."""
+        key, cursor_key = self._key("inbox-stream", player_id), self._key("inbox-cursor", session_id)
+        cursor = after or self.redis.get(cursor_key) or self._inbox_end(player_id)
+        kwargs = {"count": 100}
         if wait_s > 0:
-            first = self.redis.blpop([key], timeout=wait_s)
-            if first:
-                messages.append(json.loads(first[1]))
-        while True:
-            item = self.redis.lpop(key)
-            if item is None:
-                return messages
-            messages.append(json.loads(item))
+            kwargs["block"] = wait_s * 1000
+        entries = self.redis.xread({key: cursor}, **kwargs)
+        messages = []
+        for _, items in entries or []:
+            for message_id, fields in items:
+                cursor = message_id
+                messages.append(json.loads(fields["m"]))
+        self.redis.set(cursor_key, cursor, ex=self.INBOX_TTL_S)
+        return messages, cursor
+
+    def drop_inbox_cursor(self, session_id):
+        self.redis.delete(self._key("inbox-cursor", session_id))

@@ -32,6 +32,16 @@ services:
       LEDGER_MAX_CLOCK_SKEW: ${LEDGER_MAX_CLOCK_SKEW:-300}
       # bearer token for the /admin routes (replay); empty: the admin routes are off
       LEDGER_ADMIN_TOKEN: ${LEDGER_ADMIN_TOKEN:-}
+      # sign-in providers, each one off while empty (see server/README.md)
+      LEDGER_APPLE_AUDIENCES: ${LEDGER_APPLE_AUDIENCES:-}     # bundle ids / services ids
+      LEDGER_GOOGLE_AUDIENCES: ${LEDGER_GOOGLE_AUDIENCES:-}   # OAuth client ids
+      LEDGER_SMTP_HOST: ${LEDGER_SMTP_HOST:-}                 # email sign-in codes
+      LEDGER_SMTP_PORT: ${LEDGER_SMTP_PORT:-587}
+      LEDGER_SMTP_USER: ${LEDGER_SMTP_USER:-}
+      LEDGER_SMTP_PASSWORD: ${LEDGER_SMTP_PASSWORD:-}
+      LEDGER_EMAIL_FROM: ${LEDGER_EMAIL_FROM:-}
+      # 1: anyone can sign in as anyone ("dev" provider, email codes in the reply). Tests only
+      LEDGER_DEV_IDENTITIES: ${LEDGER_DEV_IDENTITIES:-}
     volumes:
       - server-data:/data          # SQLite database and the compiled binaries
       - ./chess:/app/chess:ro      # logic and data versions: add a folder and restart the server

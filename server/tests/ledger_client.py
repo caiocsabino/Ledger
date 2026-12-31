@@ -5,6 +5,7 @@ commands and syncs them later. The network can lose requests and replies (`Api(l
 recovers the way a real one has to, from the server's records:
 
     sync lost        resend: an `out_of_order` reply says which commands the server already has
+                     (sameDevice false: another device of the player synced first, reload the stored state)
     move post lost   resend: a `wrong_ply` (or, if that move ended the game, `match_finished`) reply plus the
                      server's move at that ply says if it was ours
     matchmaking lost resend with the same requestId: the server queues it once
@@ -128,18 +129,60 @@ def match_of(model, match_id):
 
 
 class Client:
-    """One player. Not thread safe: one thread drives one client."""
+    """One device of one player. Not thread safe: one thread drives one client.
 
-    def __init__(self, api, game, clock=None):
+    Client(api, game) creates a player; Client.login(...) signs in to an existing one (another device)."""
+
+    def __init__(self, api, game, clock=None, device=None, session=None):
         self.api, self.game = api, game
         self.clock = clock or (lambda: int(__import__("time").time()))
-        status, reply = api.call("POST", "/players", lossy=False)
-        assert status == 200, reply
-        self.id, self.token, self.state = reply["playerId"], reply["token"], reply["state"]
+        if session is None:
+            status, session = api.call("POST", "/players", {"device": device} if device else None, lossy=False)
+            assert status == 200, session
+        self.id, self.token, self.session_id, self.state = session["playerId"], session["token"], session["sessionId"], session["state"]
+        self.device = device
         self.initial_state = self.state
         self.pending = []           # commands run locally, not synced yet
         self.started = set()        # matches this client started (a finished one must never be started again)
         self.timestamp = 0
+        if "sequence" in session:   # signed in to a player that may have played already
+            self._adopt(session["state"])
+
+    @classmethod
+    def login(cls, api, game, provider, credential, device=None, create=False, clock=None):
+        """Signs in on a new device. Returns (client or None, status, reply)."""
+        status, reply = api.call("POST", "/auth/login", {"provider": provider, "credential": credential, "device": device,
+                                                         "create": create}, lossy=False)
+        if status != 200:
+            return None, status, reply
+        return cls(api, game, clock, device, reply), status, reply
+
+    def _adopt(self, state):
+        self.state, self.pending = state, []
+        joined = {m["matchId"] for m in self.server_matches() if m["joined"]}
+        self.started = set(self.ongoing()) | joined
+
+    def reload(self):
+        """Drops the local commands and goes on from the server's state (another device synced first)."""
+        status, reply = self.call("GET", f"/players/{self.id}")
+        assert status == 200, reply
+        self._adopt(reply["state"])
+        self.api.stats.add("reloads")
+
+    def resume(self):
+        """What a device does when the player comes back to it: send what it has, and go on from the server's
+        state if another device played in the meantime. Returns True if it reloaded."""
+        status, reply = self.sync()
+        if status == 409 and reply.get("status") == "out_of_order" and not reply.get("sameDevice", True):
+            self.reload()
+            return True
+        assert status == 200, (status, reply)
+        status, reply = self.call("GET", f"/players/{self.id}")
+        assert status == 200, reply
+        if reply["sequence"] != self.model["m_totalCommandsExecuted"]:
+            self.reload()
+            return True
+        return False
 
     # ---- local ----
 
@@ -188,7 +231,8 @@ class Client:
                 continue
             if status == 200:
                 self.pending = []
-            elif status == 409 and reply.get("status") == "out_of_order" and reply["serverSequence"] > self.pending[0]["m_sequenceNumber"]:
+            elif (status == 409 and reply.get("status") == "out_of_order" and reply["serverSequence"] > self.pending[0]["m_sequenceNumber"]
+                  and reply.get("sameDevice", True)):
                 # the reply to an earlier sync was lost but the server stored it: drop what it already has
                 self.pending = [c for c in self.pending if c["m_sequenceNumber"] >= reply["serverSequence"]]
                 self.api.stats.add("syncs recovered")
@@ -214,7 +258,8 @@ class Client:
 
     def wait(self, seconds=1):
         """Long poll the inbox; the messages only say "look again", the content comes from the match endpoints."""
-        self.call("GET", f"/players/{self.id}/inbox?wait={seconds}")
+        status, reply = self.call("GET", f"/players/{self.id}/inbox?wait={seconds}")
+        return reply.get("messages", []) if status == 200 else []
 
     def post_move(self, match_id, body):
         """Posts a move until the server answers. A lost reply is detected by finding our move at that ply."""
@@ -241,10 +286,12 @@ class Client:
         self.started.add(info["matchId"])
 
     def catch_up(self):
-        """Starts new matches and applies the opponents' moves this client missed. Returns the moves applied."""
+        """Starts new matches and applies the moves this client missed (the opponent's, and its own posted from
+        another device). Returns the moves applied. A finished match the player never started (another device
+        played it and never synced) is started and replayed too, or its points would be lost."""
         applied = []
         for info in self.server_matches():
-            if info["matchId"] not in self.started and info["result"] == "ongoing":
+            if info["matchId"] not in self.started and (info["result"] == "ongoing" or not info["joined"]):
                 self.start(info)
         for match_id, match in self.ongoing().items():
             for move in self.server_match(match_id, match["plies"])["moves"]:

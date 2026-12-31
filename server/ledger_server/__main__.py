@@ -13,6 +13,7 @@ import redis
 
 from .app import make_server
 from .builder import build
+from . import identity
 from .cache import Cache
 from .service import GameService
 from .storage import Storage
@@ -53,7 +54,20 @@ def main():
     p.add_argument("--max-clock-skew", type=int, default=int(env("LEDGER_MAX_CLOCK_SKEW", "300")),
                    help="seconds a command timestamp may be ahead of the server clock")
     p.add_argument("--admin-token", default=env("LEDGER_ADMIN_TOKEN", ""),
-                   help="enables the /admin routes (replay) for this bearer token")
+                   help="enables the /admin routes (replay, recovery) for this bearer token")
+    # sign-in providers (each one is off without its settings)
+    p.add_argument("--apple-audiences", default=env("LEDGER_APPLE_AUDIENCES", ""),
+                   help="Sign in with Apple: comma separated bundle ids / services ids the ID tokens must be for")
+    p.add_argument("--google-audiences", default=env("LEDGER_GOOGLE_AUDIENCES", ""),
+                   help="Google Sign-In: comma separated OAuth client ids the ID tokens must be for")
+    p.add_argument("--smtp-host", default=env("LEDGER_SMTP_HOST", ""), help="email sign-in codes are sent through this server")
+    p.add_argument("--smtp-port", type=int, default=int(env("LEDGER_SMTP_PORT", "587")))
+    p.add_argument("--smtp-user", default=env("LEDGER_SMTP_USER", ""))
+    p.add_argument("--smtp-password", default=env("LEDGER_SMTP_PASSWORD", ""))
+    p.add_argument("--smtp-starttls", default=env("LEDGER_SMTP_STARTTLS", "1"))
+    p.add_argument("--email-from", default=env("LEDGER_EMAIL_FROM", ""))
+    p.add_argument("--dev-identities", default=env("LEDGER_DEV_IDENTITIES", ""),
+                   help="1: the 'dev' provider (trusts the client) and email codes in the reply. TESTS ONLY")
     a = p.parse_args()
 
     os.makedirs(os.path.dirname(os.path.abspath(a.db)), exist_ok=True)
@@ -61,14 +75,18 @@ def main():
     workers = WorkerPool(catalog, a.workers_per_binary)
     redis_client = redis.Redis.from_url(a.redis_url, decode_responses=True)
     redis_client.ping()
+    identities = identity.from_settings(redis_client, a.apple_audiences, a.google_audiences, a.smtp_host, a.smtp_port,
+                                        a.smtp_user, a.smtp_password, a.email_from, a.smtp_starttls not in ("0", "false", ""),
+                                        dev=a.dev_identities in ("1", "true"))
     service = GameService(catalog, workers, Storage(a.db), Cache(redis_client),
                           new_player_logic=a.new_player_logic or None, new_player_data=parse_weights(a.new_player_data),
-                          max_clock_skew=a.max_clock_skew)
+                          max_clock_skew=a.max_clock_skew, identities=identities)
 
     server = make_server(service, a.host, a.port, admin_token=a.admin_token or None)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     print(f"[server] listening on {a.host}:{a.port}, new players get logic {service.new_player_logic} "
-          f"and data {service.new_player_data}, admin routes {'on' if a.admin_token else 'off'}", flush=True)
+          f"and data {service.new_player_data}, admin routes {'on' if a.admin_token else 'off'}, "
+          f"sign-in with {identities.names() or 'nothing'}", flush=True)
     try:
         server.serve_forever()
     finally:

@@ -1,7 +1,9 @@
 """Stress test of the running server (Docker: see run_tests.sh). Everything below runs at the same time:
 
   * honest players: pairs found by matchmaking play whole random games (python-chess picks legal moves, the
-    game's own logic decides when a game ends), over a network that loses requests and replies;
+    game's own logic decides when a game ends), over a network that loses requests and replies; every other one
+    plays on two devices (signed in with an identity), switching between them in the middle of games and often
+    leaving unsynced commands behind on the device it leaves;
   * cheaters: each tries one trick against a partner (made-up opponent moves, changed states, someone else's
     token, replaying a finished match...) and must be caught, while the partner stays clean;
   * races: the same sync sent 8 times at once, 8 moves posted for the same ply at once, 20 players asking for a
@@ -45,6 +47,7 @@ stats = Stats()
 failures, failures_lock = [], threading.Lock()
 all_clients, clients_lock = [], threading.Lock()
 honest_ids, flagged_on_purpose = set(), set()
+active_device = {}  # player id -> the device it played on last (players with two devices)
 v2_queue_lock = threading.Lock()  # cheaters and races pair up on 2.0.0 one pair at a time (their own queue)
 deadline = time.time() + TIMEOUT
 abort = threading.Event()  # set by the first failure: players waiting for a partner that stopped give up at once
@@ -101,12 +104,43 @@ def to_chess(board, move):
     return chess.Move(move["moverIndex"], move["targetIndex"], promotion)
 
 
-def honest_player(client, seed):
+def second_device(client, game, seed):
+    """Links an identity on the first device and signs in with it on a second one."""
+    status, reply = client.call("POST", f"/players/{client.id}/identities", {"provider": "dev", "credential": {"subject": f"stress-{seed}"}})
+    check(f"player {client.id}: link an identity", status == 200 and reply["status"] in ("linked", "already"), reply)
+    other, status, reply = Client.login(Api(URL, loss=LOSS, seed=seed + 1, stats=stats), game, "dev", {"subject": f"stress-{seed}"},
+                                        device="phone")
+    check(f"player {client.id}: sign in on a second device", other is not None and other.id == client.id, reply)
+    return other
+
+
+def rebuild_boards(client):
+    """python-chess boards for the device's own view of its matches (after a reload or a switch)."""
+    boards = {}
+    for match_id, match in client.ongoing().items():
+        board = boards[match_id] = chess.Board()
+        for move in client.server_match(match_id)["moves"]:
+            if move["ply"] < match["plies"]:
+                board.push(to_chess(board, move))
+    return boards
+
+
+def honest_player(client, seed, game=None):
     rng, boards, requested, finished = random.Random(seed), {}, False, 0
     sync_every = rng.randint(4, 30)
+    devices = [client, second_device(client, game, seed)] if game else [client]
     while finished < GAMES:
         time_left()
         busy = False
+        if len(devices) > 1 and rng.random() < 0.04:
+            # the player puts this device away (sometimes without syncing) and goes on with the other one
+            if rng.random() < 0.5 and client.pending:
+                must_sync(client, "sync before switching devices")
+            client = devices[1] if client is devices[0] else devices[0]
+            if client.resume():
+                stats.add("device switches with a reload")
+            stats.add("device switches")
+            boards = rebuild_boards(client)
         if not requested and not client.ongoing():
             status, reply = client.request_match()
             check(f"player {client.id}: matchmaking", status == 200, reply)
@@ -139,6 +173,7 @@ def honest_player(client, seed):
         if not busy:
             client.wait(1)
     must_sync(client, "final sync")
+    active_device[client.id] = client
 
 
 # ---- cheaters (each on logic 2.0.0 with its partner, in a queue no honest player uses) ----
@@ -333,7 +368,8 @@ def main():
     replayer = threading.Thread(target=replays_under_load, args=(admin, stop))
     replayer.start()
     with ThreadPoolExecutor(PAIRS * 2 + len(CHEATS) + 3) as pool:
-        jobs = [pool.submit(run, f"honest player {c.id}", honest_player, c, SEED * 7 + i) for i, c in enumerate(honest)]
+        jobs = [pool.submit(run, f"honest player {c.id}", honest_player, c, SEED * 7 + i, game if i % 2 else None)
+                for i, c in enumerate(honest)]
         jobs += [pool.submit(run, f"cheat '{kind}'", cheat, kind, game, admin, SEED * 100 + 10 * i) for i, kind in enumerate(CHEATS)]
         jobs += [pool.submit(run, name, fn, game, admin) for name, fn in
                  (("duplicate sync race", race_duplicate_sync), ("same ply race", race_same_ply), ("matchmaking race", race_matchmaking))]
@@ -346,6 +382,7 @@ def main():
     # ---- the end state ----
     results, plies, raw, stored = {}, 0, 0, 0
     for c in honest:
+        c = active_device.get(c.id, c)
         info = admin.player(c.id)
         check(f"honest player {c.id} is not flagged", not info["flagged"], info["flagReason"])
         check(f"honest player {c.id}: server state is the client's", info["state"] == c.state)

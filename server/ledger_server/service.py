@@ -1,4 +1,5 @@
-"""What the server does, without HTTP: create players, verify and replay syncs, matchmaking and refereeing matches."""
+"""What the server does, without HTTP: create players, sign in from any device, verify and replay syncs, matchmaking
+and refereeing matches, and the admin tools (replay, recovery)."""
 
 import hashlib
 import json
@@ -7,10 +8,12 @@ import time
 
 from . import game
 from .builder import version_key
+from .identity import Identities, IdentityError, normalize_email
 from .storage import sequence_of
 from .workers import BinaryError
 
 MAX_COMMANDS_PER_SYNC = 10000
+MAX_LABEL = 64
 REPLAY_CHUNK = 5000          # commands per binary request when replaying a whole history
 NO_TIME_LIMIT = 2 ** 64 - 2  # a replay accepts the timestamps the syncs already accepted
 
@@ -22,8 +25,10 @@ class ServiceError(Exception):
 
 
 class GameService:
-    def __init__(self, catalog, workers, storage, cache, new_player_logic=None, new_player_data=None, max_clock_skew=300, log=print):
+    def __init__(self, catalog, workers, storage, cache, new_player_logic=None, new_player_data=None, max_clock_skew=300,
+                 identities=None, log=print):
         self.catalog, self.workers, self.storage, self.cache, self.log = catalog, workers, storage, cache, log
+        self.identities = identities or Identities()
         self.new_player_logic = new_player_logic or catalog.latest_logic
         # A/B test: {data version: weight}; by default every new player gets the newest data
         self.new_player_data = new_player_data or {catalog.data_versions[-1]: 1}
@@ -53,9 +58,23 @@ class GameService:
                 return data
             point -= weight
 
-    def create_player(self):
+    @staticmethod
+    def _label(label):
+        if label is None:
+            return ""
+        if not isinstance(label, str) or len(label) > MAX_LABEL:
+            raise ServiceError(400, {"error": f"device must be a string of at most {MAX_LABEL} characters"})
+        return label
+
+    def _new_session(self, player_id, label, origin):
         token = secrets.token_urlsafe(32)
-        player_id = self.storage.reserve_player_id(token)
+        session_id = self.storage.create_session(player_id, token, label, origin)
+        self.cache.start_inbox(player_id, session_id)
+        return {"token": token, "sessionId": session_id}
+
+    def create_player(self, label=None, origin="created"):
+        label = self._label(label)
+        player_id = self.storage.reserve_player_id()
         logic, data = self.new_player_logic, self._pick_data(player_id)
         try:
             reply = self.workers.new_player(logic, data, player_id)
@@ -65,8 +84,12 @@ class GameService:
             self.storage.delete_player(player_id)
             raise
         self.storage.finish_player(player_id, logic, data, reply["playerModel"])
-        return {"playerId": player_id, "token": token, "logicVersion": logic, "dataVersion": data,
+        return {"playerId": player_id, **self._new_session(player_id, label, origin), "logicVersion": logic, "dataVersion": data,
                 "state": reply["playerModel"], "data": json.loads(self.catalog.data_json(data))}
+
+    def authenticate(self, player_id, token):
+        """The session id of this token, if it is a live session of this player."""
+        return self.storage.authenticate(player_id, token)
 
     def _player(self, player_id):
         player = self.cache.get_player(player_id) or self.storage.get_player(player_id)
@@ -76,7 +99,7 @@ class GameService:
 
     def player_info(self, player_id):
         player = self._player(player_id)
-        return {"playerId": player_id, "state": player["state"], "flagged": bool(player["flagged"]),
+        return {"playerId": player_id, "state": player["state"], "sequence": player["seq"], "flagged": bool(player["flagged"]),
                 "createdLogicVersion": player["created_logic_version"], "createdDataVersion": player["created_data_version"],
                 "logicVersion": player["logic_version"], "dataVersion": player["data_version"],
                 **self._available(player)}
@@ -84,6 +107,83 @@ class GameService:
     def _available(self, player):
         """What the client should switch to with a SelectDataAndVersion command, when it differs from now."""
         return {"availableLogicVersion": self.catalog.latest_logic, "availableDataVersion": player["assigned_data_version"]}
+
+    # ---- signing in from any device ----
+    # A device without a token signs in with an identity linked to the player (POST /auth/login) and gets its own
+    # session. It then loads the stored state (GET /players/<id>) and goes on from there: the sequence numbers make
+    # sure only one device's commands are accepted for each position, the other one gets out_of_order and reloads.
+
+    def _identity(self, provider, credential):
+        if not isinstance(provider, str):
+            raise ServiceError(400, {"error": "expected a provider"})
+        try:
+            return self.identities.verify(provider, credential)
+        except IdentityError as e:
+            raise ServiceError(e.status, {"status": "identity_refused", "reason": e.reason})
+
+    def providers(self):
+        return {"providers": self.identities.names()}
+
+    def email_code(self, email):
+        try:
+            return self.identities.get("email").send_code(email)
+        except IdentityError as e:
+            raise ServiceError(e.status, {"status": "identity_refused", "reason": e.reason})
+
+    def login(self, provider, credential, label=None, create=False):
+        """A new session for the player linked to this identity. With create, a player is made and linked when
+        the identity has none (the first sign-in on a fresh install)."""
+        label = self._label(label)
+        identity = self._identity(provider, credential)
+        player_id = self.storage.find_identity(identity.provider, identity.subject)
+        if player_id is not None:
+            session = self._new_session(player_id, label, "login:" + identity.provider)
+            return {"status": "signed_in", "playerId": player_id, **session, **self.player_info(player_id)}
+        if not create:
+            raise ServiceError(404, {"status": "no_player", "reason": "no player is linked to this identity"})
+        created = self.create_player(label, "login:" + identity.provider)
+        result = self.storage.link_identity(created["playerId"], identity.provider, identity.subject, identity.display)
+        if result == "taken":
+            # another device signed in with the same new identity at the same moment: use its player
+            self.storage.delete_player(created["playerId"])
+            return self.login(provider, credential, label, create=False)
+        self.log(f"[auth] player {created['playerId']} created by {identity.provider} sign-in")
+        return {"status": "created", **created}
+
+    def link_identity(self, player_id, provider, credential):
+        """Links an identity the player proves to have, so other devices can sign in to this player with it."""
+        self._player(player_id)
+        identity = self._identity(provider, credential)
+        result = self.storage.link_identity(player_id, identity.provider, identity.subject, identity.display)
+        if result == "taken":
+            raise ServiceError(409, {"status": "identity_taken", "reason": "this identity signs in to another player"})
+        if result == "provider_taken":
+            raise ServiceError(409, {"status": "provider_taken",
+                                     "reason": f"this player already has a {identity.provider} identity: unlink it first"})
+        return {"status": result, "provider": identity.provider, "display": identity.display}
+
+    def unlink_identity(self, player_id, provider):
+        if not self.storage.unlink_identity(player_id, provider):
+            raise ServiceError(404, {"error": f"no {provider} identity on this player"})
+        return {"status": "unlinked", "provider": provider}
+
+    def player_identities(self, player_id):
+        return {"identities": [{"provider": i["provider"], "display": i["display"], "createdAt": i["created_at"]}
+                               for i in self.storage.identities(player_id)]}
+
+    def sessions(self, player_id, current):
+        return {"sessions": [{"sessionId": x["id"], "device": x["label"], "origin": x["origin"], "createdAt": x["created_at"],
+                              "lastSeenAt": x["last_seen_at"], "current": x["id"] == current}
+                             for x in self.storage.sessions(player_id)]}
+
+    def revoke_session(self, player_id, session_id, current):
+        """Signs a device out (session_id), or every device but the current one (session_id None)."""
+        if session_id is None:
+            return {"status": "revoked", "count": self.storage.revoke_sessions(player_id, keep_id=current)}
+        if not self.storage.revoke_sessions(player_id, session_id=session_id):
+            raise ServiceError(404, {"error": "no such session"})
+        self.cache.drop_inbox_cursor(session_id)
+        return {"status": "revoked", "count": 1}
 
     # ---- running commands through the binaries ----
 
@@ -116,7 +216,17 @@ class GameService:
 
     # ---- syncs ----
 
-    def sync(self, player_id, commands, client_state):
+    def _out_of_order(self, player_id, server_seq, first_seq, session_id):
+        """A resend after a lost reply, a gap, or another device of the player synced first. sameDevice tells the
+        client which: true when every command the server has from first_seq on came from this session (drop those
+        and send the rest), false when another device sent some (reload the stored state, the local commands are
+        built on another history)."""
+        body = {"status": "out_of_order", "serverSequence": server_seq}
+        if session_id is not None and first_seq < server_seq:
+            body["sameDevice"] = self.storage.synced_by(player_id, first_seq, server_seq) == {session_id}
+        return ServiceError(409, body)
+
+    def sync(self, player_id, commands, client_state, session_id=None):
         if not isinstance(commands, list) or not isinstance(client_state, str):
             raise ServiceError(400, {"error": "expected {\"commands\": [...], \"state\": \"<player model json>\"}"})
         if not commands:
@@ -135,7 +245,7 @@ class GameService:
             # commands must continue exactly where the stored state stopped (a resend or a gap is not a desync)
             seq = player["seq"]
             if [c["m_sequenceNumber"] for c in commands] != list(range(seq, seq + len(commands))):
-                raise ServiceError(409, {"status": "out_of_order", "serverSequence": seq})
+                raise self._out_of_order(player_id, seq, commands[0]["m_sequenceNumber"], session_id)
 
             # only the new commands are simulated, from the last verified state
             state, logic, data, executed, reason = self._run(
@@ -157,12 +267,12 @@ class GameService:
 
             self.cache.drop_player(player_id)
             if reason is not None:
-                self.storage.flag_desync(player_id, seq, reason, commands, client_state, state)
+                self.storage.flag_desync(player_id, seq, reason, commands, client_state, state, session_id)
                 self.log(f"[sync] player {player_id} flagged: {reason}")
                 raise ServiceError(409, {"status": "desync", "reason": reason})
 
-            if not self.storage.commit_sync(player_id, seq, logic, data, state, commands, checks.joined):
-                raise ServiceError(409, {"status": "out_of_order", "serverSequence": self.storage.get_player(player_id)["seq"]})
+            if not self.storage.commit_sync(player_id, seq, logic, data, state, commands, checks.joined, session_id):
+                raise self._out_of_order(player_id, self.storage.get_player(player_id)["seq"], seq, session_id)
             player.update(state=state, logic_version=logic, data_version=data, seq=sequence_of(state))
             self.cache.set_player(player)
             return {"status": "ok", "sequence": player["seq"], "logicVersion": logic, "dataVersion": data, **self._available(player)}
@@ -199,14 +309,85 @@ class GameService:
             return {**report, "status": "mismatch", "reason": "the replayed state differs from the stored state"}
         return {**report, "status": "ok", "sequence": sequence_of(state)}
 
-    def admin_player(self, player_id):
+    def _stored_player(self, player_id):
         player = self.storage.get_player(player_id)
         if player is None:
             raise ServiceError(404, {"error": "unknown player"})
+        return player
+
+    def admin_player(self, player_id):
+        player = self._stored_player(player_id)
         return {"playerId": player_id, "flagged": bool(player["flagged"]), "flagReason": player["flag_reason"],
                 "sequence": player["seq"], "logicVersion": player["logic_version"], "dataVersion": player["data_version"],
                 "createdLogicVersion": player["created_logic_version"], "createdDataVersion": player["created_data_version"],
-                "state": player["state"], "storage": self.storage.storage_stats(player_id)}
+                "state": player["state"], "storage": self.storage.storage_stats(player_id),
+                "sessions": self.storage.sessions(player_id, include_revoked=True),
+                "identities": self.storage.identities(player_id), "adminActions": self.storage.admin_actions(player_id)}
+
+    # ---- recovery (admin): the player lost every device and every identity ----
+
+    def recover(self, player_id, body):
+        """A new session for the player, for support to hand over, optionally signing every other device out
+        (a lost or stolen device). The stored state is the verified one: the new device loads it and goes on."""
+        body = body if isinstance(body, dict) else {}
+        reason, revoke = body.get("reason"), body.get("revokeSessions", True)
+        if not isinstance(reason, str) or not reason.strip():
+            raise ServiceError(400, {"error": "a recovery needs a reason (it is kept in the audit log)"})
+        if not isinstance(revoke, bool):
+            raise ServiceError(400, {"error": "revokeSessions must be true or false"})
+        player = self._stored_player(player_id)
+        revoked = self.storage.revoke_sessions(player_id) if revoke else 0
+        session = self._new_session(player_id, self._label(body.get("device", "recovery")), "recovery")
+        self.storage.log_admin(player_id, "recover", {"reason": reason, "sessionId": session["sessionId"], "revokedSessions": revoked})
+        self.log(f"[admin] player {player_id} recovered ({reason}), {revoked} sessions revoked")
+        return {"status": "recovered", "playerId": player_id, **session, "revokedSessions": revoked,
+                "sequence": player["seq"], "state": player["state"]}
+
+    def admin_link_identity(self, player_id, body):
+        """Links an identity support has checked by other means (the player has no device to prove it from)."""
+        body = body if isinstance(body, dict) else {}
+        provider, subject, reason = body.get("provider"), body.get("subject"), body.get("reason")
+        if not all(isinstance(v, str) and v for v in (provider, subject, reason)):
+            raise ServiceError(400, {"error": "expected provider, subject and reason"})
+        if provider == "email":
+            try:
+                subject = normalize_email(subject)
+            except IdentityError as e:
+                raise ServiceError(400, {"error": e.reason})
+        self._stored_player(player_id)
+        owner = self.storage.find_identity(provider, subject)
+        if owner is not None and owner != player_id:
+            raise ServiceError(409, {"status": "identity_taken", "playerId": owner})
+        replace = body.get("replace", False) is True
+        if replace and owner is None:
+            self.storage.unlink_identity(player_id, provider)
+        result = self.storage.link_identity(player_id, provider, subject, body.get("display") or (subject if provider == "email" else None))
+        if result == "taken":  # linked to another player in the meantime
+            raise ServiceError(409, {"status": "identity_taken", "playerId": self.storage.find_identity(provider, subject)})
+        if result == "provider_taken":
+            raise ServiceError(409, {"status": "provider_taken", "reason": "pass \"replace\": true to replace it"})
+        self.storage.log_admin(player_id, "link_identity", {"provider": provider, "subject": subject, "reason": reason, "replace": replace})
+        return {"status": result, "provider": provider}
+
+    def admin_unlink_identity(self, player_id, provider, reason):
+        if not isinstance(reason, str) or not reason.strip():
+            raise ServiceError(400, {"error": "expected a reason"})
+        if not self.storage.unlink_identity(player_id, provider):
+            raise ServiceError(404, {"error": f"no {provider} identity on this player"})
+        self.storage.log_admin(player_id, "unlink_identity", {"provider": provider, "reason": reason})
+        return {"status": "unlinked", "provider": provider}
+
+    def find_player(self, provider, subject):
+        """Support: which player does this Apple id / Google id / email address sign in to?"""
+        if provider == "email":
+            try:
+                subject = normalize_email(subject)
+            except IdentityError as e:
+                raise ServiceError(400, {"error": e.reason})
+        player_id = self.storage.find_identity(provider, subject)
+        if player_id is None:
+            raise ServiceError(404, {"error": "no player has this identity"})
+        return {"playerId": player_id, "provider": provider}
 
     # ---- matchmaking ----
 
@@ -303,5 +484,7 @@ class GameService:
             self.log(f"[match] {match_id} finished: {reply['result']}")
         return {"status": "accepted", "ply": ply, "result": reply["result"]}
 
-    def inbox(self, player_id, wait_s):
-        return {"messages": self.cache.pop_all(player_id, wait_s)}
+    def inbox(self, player_id, session_id, wait_s, after=None):
+        """Every device of the player reads every message (one cursor per session)."""
+        messages, cursor = self.cache.read_inbox(player_id, session_id, wait_s, after)
+        return {"messages": messages, "cursor": cursor}

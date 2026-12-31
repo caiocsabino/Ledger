@@ -31,7 +31,11 @@ Settings (environment variables in `docker-compose.yml`, or `python -m ledger_se
 | `LEDGER_NEW_PLAYER_LOGIC` | latest logic | logic version for new players |
 | `LEDGER_WORKERS_PER_BINARY` | 2 | processes per binary (requests to one process run one at a time) |
 | `LEDGER_MAX_CLOCK_SKEW` | 300 | seconds a command timestamp may be ahead of the server clock |
-| `LEDGER_ADMIN_TOKEN` | empty | bearer token for the `/admin` routes (replay); empty turns them off |
+| `LEDGER_ADMIN_TOKEN` | empty | bearer token for the `/admin` routes (replay, recovery); empty turns them off |
+| `LEDGER_APPLE_AUDIENCES` | empty | Sign in with Apple: comma separated bundle ids / services ids; empty: off |
+| `LEDGER_GOOGLE_AUDIENCES` | empty | Google Sign-In: comma separated OAuth client ids; empty: off |
+| `LEDGER_SMTP_HOST`, `_PORT` (587), `_USER`, `_PASSWORD`, `LEDGER_EMAIL_FROM` | empty | email sign-in codes; no host: off |
+| `LEDGER_DEV_IDENTITIES` | empty | `1`: the `dev` provider (trusts the client) and email codes in the reply. **Tests only** |
 | `LEDGER_HTTP_PORT` | 8080 | port on the host (compose only) |
 
 Without Docker: `pip install -r requirements.txt`, start Redis, then `python -m ledger_server` from this folder.
@@ -55,27 +59,66 @@ the compose file).
 
 | | |
 |---|---|
-| `POST /players` | new player: `playerId`, `token`, `state`, `data`, versions |
+| `POST /players` | `{"device"}`: new player: `playerId`, `token`, `sessionId`, `state`, `data`, versions |
 | `GET /versions`, `GET /data/<id>` | available versions and binaries; a data JSON |
-| `GET /players/<id>` | stored state, versions, `availableLogicVersion` / `availableDataVersion` |
+| `GET /auth/providers` | the sign-in providers this server has on |
+| `POST /auth/email/code` | `{"email"}`: sends a 6 digit sign-in code |
+| `POST /auth/login` | `{"provider", "credential", "device", "create"}`: a new session for the player linked to the identity (`create`: make one if none) |
+| `GET /players/<id>` | stored state, `sequence`, versions, `availableLogicVersion` / `availableDataVersion` |
+| `GET`/`POST /players/<id>/identities`, `DELETE .../identities/<provider>` | list / link `{"provider", "credential"}` / unlink |
+| `GET /players/<id>/sessions`, `DELETE .../sessions/<id \| current \| others>` | the signed-in devices; sign one (or all others) out |
 | `POST /players/<id>/sync` | `{"commands": [...], "state": "<player model JSON text>"}` |
 | `POST`/`DELETE /players/<id>/matchmaking` | join / leave the queue |
-| `GET /players/<id>/inbox?wait=20` | `match` and `move` messages (long poll) |
+| `GET /players/<id>/inbox?wait=20&after=<cursor>` | `match` and `move` messages (long poll), for every device |
 | `GET /players/<id>/matches` | the player's matches: players, versions, plies, result, `joined` |
 | `GET /players/<id>/matches/<match>?from=N` | a match and its moves from ply N |
 | `POST /players/<id>/matches/<match>/moves` | `{"ply", "whiteTurn", "moverIndex", "targetIndex", "promotionType"}` |
 | `GET /admin/players/<id>` | admin: stored player, flag, command storage sizes |
 | `POST /admin/players/<id>/replay` | admin: rebuild the player from its creation, compare with the stored state |
+| `POST /admin/players/<id>/recover` | admin: `{"reason", "revokeSessions" (true), "device"}`: a new token and the stored state |
+| `POST /admin/players/<id>/identities`, `DELETE .../identities/<provider>?reason=` | admin: link `{"provider", "subject", "reason", "replace"}` / unlink |
+| `GET /admin/identities/<provider>?subject=` | admin: which player an identity signs in to |
 
-Calls on `/players/<id>/...` need `Authorization: Bearer <token>` (the token from `POST /players`), calls on
-`/admin/...` the admin token.
+Calls on `/players/<id>/...` need `Authorization: Bearer <token>` (a session token), calls on `/admin/...` the
+admin token.
+
+### Accounts, devices and recovery
+
+A player is its id and its stored state; **sessions** and **identities** only say who may act for it.
+
+* **Sessions**: every device has its own token (`POST /players`, `/auth/login` or a recovery make one). The
+  server keeps only its SHA-256, with the device name, where it came from and when it was last used. A device
+  can be signed out (`DELETE .../sessions/<id>`, `others`, `current`) and its token stops working at once.
+* **Identities**: a player links an Apple ID, a Google account or an email address it proves to have
+  (`POST .../identities`); any device can then sign in with it (`POST /auth/login`) and gets its own session.
+  An identity belongs to one player, a player has at most one per provider. `create: true` makes and links a
+  player on the first sign-in (several devices doing that at once all get the same player).
+  * `apple` / `google`: `{"idToken": "<JWT>", "nonce"?}` from Sign in with Apple / Google Sign-In on the client.
+    The server checks the RS256 signature with the provider's published keys (fetched and cached), the issuer,
+    the audience (the ids in the settings), the expiry and the nonce if one is sent.
+  * `email`: `POST /auth/email/code` mails a code; `{"email", "code"}` is the credential. A code lasts 10
+    minutes, 5 tries; at most one code every 30 seconds and 10 a day per address.
+  * Another provider (Google Play Games, Game Center, Steam) is a class with `verify(credential)` in
+    `identity.py` that returns the provider's stable user id.
+* **Switching devices**: the device signs in, loads `GET /players/<id>` (state and `sequence`) and catches up
+  from `GET .../matches`, applying its own moves too (another device may have posted them). The sequence numbers
+  make the commands of one device win at each position; the other gets `409 out_of_order` with
+  `"sameDevice": false` and must reload, never resend the rest (its commands are built on another history and
+  would be a desync). A match the player finished on a device that never synced has `joined: false`: start it
+  and apply its moves, or its points are lost. Every device reads every inbox message (one cursor per session).
+* **Recovery** (the player lost every device and identity): support finds the player
+  (`GET /admin/identities/<provider>?subject=`, or by id), checks who they are by other means, and calls
+  `POST /admin/players/<id>/recover` with a reason. It returns a new token and the stored (verified) state, and
+  by default signs every other device out (a lost or stolen device). Support can also link a new identity
+  (`POST /admin/players/<id>/identities`) so the player signs in from then on. Every admin action is kept in
+  `admin_actions` and shown by `GET /admin/players/<id>`.
 
 ### Lost requests and replies
 
 Every call can be resent safely. A client recovers like this (`tests/ledger_client.py` does it):
 
-* sync: a resend after a lost reply gets `409 out_of_order` with `serverSequence`: drop the commands below it
-  and send the rest (or nothing, if the server has them all);
+* sync: a resend after a lost reply gets `409 out_of_order` with `serverSequence` and `"sameDevice": true`: drop
+  the commands below it and send the rest (or nothing, if the server has them all);
 * move: a resend gets `409 wrong_ply` (or `match_finished` if that move ended the game): the move at that ply in
   `GET .../matches/<match>?from=<ply>` says if it was ours;
 * matchmaking: send `{"requestId": "<unique>"}` and resend the same id: it is queued once (`already_requested`);
@@ -136,16 +179,20 @@ A game provides `logic/player.h` with a `PlayerModel` (derived from `LedgerPlaye
   `command_batches` (every accepted command, kept forever: one zlib-compressed JSON array per accepted sync,
   about 9x smaller), `syncs` (every batch; a desync keeps the commands and both states, compressed), `matches`
   (players, versions, the server's copy of the match, result) and `match_moves` (every accepted move by ply).
-  The schema changed when match moves were added: an older database file must be deleted.
+  `sessions` (one token hash per device), `identities` (provider + subject -> player) and `admin_actions`.
+  The schema changed when match moves were added: a database from before that must be deleted. A database from
+  before sessions is migrated when the server starts (each player's token becomes a session).
   A sync is stored only if the player's sequence number is still the one it started from.
 * Redis (`cache.py`): one sync at a time per player, a cache of verified states, the matchmaking queue and the
-  inboxes (one matchmaking queue per logic + data version). Losing Redis loses queued matchmaking requests and unread messages, never player state.
+  inboxes (one matchmaking queue per logic + data version; one message stream per player with a cursor per
+  session), email codes. Losing Redis loses queued matchmaking requests, unread messages and pending email codes,
+  never player state.
 
 ## Test
 
 ```
 server/tests/run_tests.sh            # Docker: builds and starts the full server (project ledger-test, port 18080)
-server/tests/run_tests.sh server     # or: stress
+server/tests/run_tests.sh server     # or: identity, accounts, stress
 ```
 
 The tests run against the real stack (the image, SQLite, Redis) started with its own empty volumes, deleted
@@ -160,8 +207,14 @@ built here and in the container give the same states.
   captures, a queenside castle, checkmate), with every command, the initial and final states. It is checked
   offline (the logic must still produce exactly those states) and through the server with the server's ids.
   `make_test_sample.py` makes it again.
+* `test_identity.py` (no Docker): Apple / Google ID tokens signed with a test key, accepted or refused for each
+  reason, and the migration of a database from before sessions.
+* `test_accounts.py`: identities, email codes, sign-in races, a player on two devices (both get every message,
+  a device that was away reloads and is not flagged, a game finished on a device that never synced), signing
+  devices out, admin recovery and identity changes with their audit log. The test server has
+  `LEDGER_DEV_IDENTITIES=1`.
 * `test_stress.py`: at once, pairs from matchmaking playing whole random games over a network losing requests and
-  replies, cheaters (each caught, their partners not), the same sync sent 8 times at once, 8 moves for one ply
+  replies (half the players on two devices, switching in the middle of games), cheaters (each caught, their partners not), the same sync sent 8 times at once, 8 moves for one ply
   at once, 20 players asking for a match at the same instant, and replays during the load. At the end every
   player is replayed, and every honest player's points must agree with the server's results.
   `STRESS_PAIRS=20 STRESS_GAMES=3 STRESS_LOSS=0.25 server/tests/run_tests.sh stress` for more.
