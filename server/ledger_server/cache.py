@@ -1,4 +1,4 @@
-"""Redis: per-player sync locks, a cache of verified states, the matchmaking queue, each player's inbox and email codes.
+"""Redis: per-player sync locks, a cache of verified states, the matchmaking queues, each player's inbox and email codes.
 
 Redis is never the only copy of a player's state: SQLite is the source of truth."""
 
@@ -59,8 +59,8 @@ class Cache:
     def drop_player(self, player_id):
         self.redis.delete(self._key("player", player_id))
 
-    # ---- matchmaking: one queue per logic + data version, oldest request first, the first one plays white ----
-    # (both players of a match must run the same rules, or their copies of the match would differ)
+    # ---- matchmaking: one queue per logic + data version, oldest request first (the seats follow this order) ----
+    # (every player of a session must run the same rules, or their copies of the session would differ)
 
     def enqueue(self, player_id, queue):
         self.redis.zadd(self._key("matchmaking", queue), {str(player_id): time.time()}, nx=True)
@@ -68,24 +68,24 @@ class Cache:
     def dequeue(self, player_id, queue):
         self.redis.zrem(self._key("matchmaking", queue), str(player_id))
 
-    def pop_pair(self, queue):
-        """The two oldest requests as (white, black), or None while fewer than two players wait.
+    def pop_group(self, queue, size):
+        """The `size` oldest requests (seat order), or None while fewer players wait.
 
-        Atomic: a player leaves the queue only inside a pair, so the last request of two always sees both
-        (popping one at a time and putting it back could leave two players waiting next to each other)."""
+        Atomic: a player leaves the queue only inside a group, so the last request of a group always sees all of
+        them (popping one at a time and putting them back could leave a full group waiting)."""
         key = self._key("matchmaking", queue)
         with self.redis.pipeline() as pipe:
             while True:
                 try:
                     pipe.watch(key)
-                    oldest = pipe.zrange(key, 0, 1)
-                    if len(oldest) < 2:
+                    oldest = pipe.zrange(key, 0, size - 1)
+                    if len(oldest) < size:
                         pipe.unwatch()
                         return None
                     pipe.multi()
                     pipe.zrem(key, *oldest)
                     pipe.execute()
-                    return int(oldest[0]), int(oldest[1])
+                    return [int(p) for p in oldest]
                 except redis.WatchError:
                     continue
 
@@ -96,7 +96,7 @@ class Cache:
     # ---- messages for the clients ----
     # One stream per player, read by every device: each session has its own cursor, so a message reaches the
     # desktop and the phone alike (a list that one device pops would hide it from the other). Messages are only a
-    # wake-up: the content always comes from the match endpoints, so trimming old ones loses nothing.
+    # wake-up: the content always comes from the multiplayer endpoints, so trimming old ones loses nothing.
 
     INBOX_MAX, INBOX_TTL_S = 1000, 7 * 24 * 3600
 
@@ -110,7 +110,7 @@ class Cache:
         return last[0][0] if last else "0-0"
 
     def start_inbox(self, player_id, session_id):
-        """A new session reads the messages from now on (it catches up from the match endpoints, not old messages)."""
+        """A new device session reads the messages from now on (it catches up from the multiplayer endpoints, not old messages)."""
         self.redis.set(self._key("inbox-cursor", session_id), self._inbox_end(player_id), ex=self.INBOX_TTL_S)
 
     def read_inbox(self, player_id, session_id, wait_s=0, after=None):

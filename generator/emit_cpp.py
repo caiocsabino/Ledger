@@ -1,12 +1,17 @@
-"""C++ emitter: LRL -> header-only <module>_gen.h built on the C++ ledger framework (cpp/include/ledger)."""
-from lrl_front import is_list, elem, is_prim, is_ref
-from emit_common import cap, walk_exprs
+"""C++ emitter: LRL -> header-only code on the C++ ledger framework (ledger/cpp/include/ledger).
+
+    logic/game_logic.h    consts, classes, the player and session models, their commands, the LedgerGame
+    data/game_data.h      the data class and data()
+    server/game_server.h  the referee (LedgerReferee), only built into the server's workers
+"""
+from lrl_front import is_list, elem, is_prim, is_ref, mutated_fixpoint
+from emit_common import cap, json_keys
 
 CPP_RESERVED = set("""alignas alignof and and_eq asm auto bitand bitor bool break case catch char class compl const constexpr const_cast
 continue decltype default delete do double dynamic_cast else enum explicit export extern false float for friend goto if inline int long
 mutable namespace new noexcept not not_eq nullptr operator or or_eq private protected public register reinterpret_cast return short signed
 sizeof static static_assert static_cast struct switch template this thread_local throw true try typedef typeid typename union unsigned using
-virtual void volatile wchar_t while xor xor_eq NULL EOF errno stdin stdout stderr""".split())
+virtual void volatile wchar_t while xor xor_eq NULL EOF errno stdin stdout stderr data""".split())
 
 def mangle(n): return n + "_" if n in CPP_RESERVED else n
 
@@ -29,51 +34,20 @@ def cstr(s):
         else: out += "\\%03o" % b
     return out + '"'
 
-def mutated_fixpoint(mod):
-    """For every user method: set of parameter names that its body may modify (transitively)."""
-    meths = [(c, m) for c in mod.classes for m in c.methods]
-    mut = {id(m): set() for c, m in meths}
-
-    def root(e):
-        while e is not None and e.kind in ("index", "field"): e = e.obj
-        return e.name if e is not None and e.kind == "name" else None
-
-    changed = True
-    while changed:
-        changed = False
-        for c, m in meths:
-            names = {pn for pt, pn in m.params if is_ref(pt)}
-            found = set()
-            def visit(n):
-                if n.kind == "assign":
-                    r = root(n.target)
-                    if r in names: found.add(r)
-                if n.kind == "call":
-                    b = getattr(n, "builtin", None)
-                    if b in ("list.add", "list.clear", "list.removeLast"):
-                        r = root(n.obj)
-                        if r in names: found.add(r)
-                    cm = getattr(n, "method", None)
-                    if cm is not None:
-                        if not cm.const and n.obj is not None:
-                            r = root(n.obj)
-                            if r in names: found.add(r)
-                        for i, a in enumerate(n.args):
-                            if i < len(cm.params) and cm.params[i][1] in mut[id(cm)] and a.kind == "name" and a.name in names:
-                                found.add(a.name)
-            walk_exprs(m.body, visit)
-            if not found <= mut[id(m)]:
-                mut[id(m)] |= found; changed = True
-    return mut
-
 class CppEmitter:
     def __init__(self, mod, src):
         self.mod, self.src, self.out = mod, src, []
         self.ns = mod.name
         self.mut = mutated_fixpoint(mod)
         self.tmp = 0
+        self.player, self.session, self.data, self.referee = mod.player_model, mod.session_model, mod.data, mod.referee
 
     def w(self, ind, line): self.out.append("    " * ind + line)
+
+    def text(self):
+        text = "\n".join(self.out) + "\n"
+        self.out = []
+        return text
 
     # ------------------------------------------------------------ expressions
     def e(self, n):
@@ -106,15 +80,16 @@ class CppEmitter:
             if not n.args: return "%s()" % ct(t)
             return "lrl::makeList<%s>(%s, %s)" % (ct(elem(t)), self.e(n.args[0]), self.e(n.args[1]))
         if self.mod.cls(t).kind == "notification":
-            return "std::make_shared<const %s>(%s)" % (t, ", ".join(["lrl::constModel(shared_from_this())"] + [self.e(a) for a in n.args]))
+            return "std::make_shared<const %s>(%s)" % (t, ", ".join(["std::shared_ptr<const LedgerModel>(shared_from_this())"] + [self.e(a) for a in n.args]))
         return "%s()" % t
 
     def call(self, n):
         b = getattr(n, "builtin", None)
         args = [self.e(a) for a in n.args]
         if b == "notify":
-            nt = n.args[0].nty
-            return "NotifyClients(%s, %s)" % (cstr(nt), args[0])
+            return "NotifyClients(%s, %s)" % (cstr(n.args[0].nty), args[0])
+        if b == "data":
+            return "data()"
         if b == "copy":
             return "%s(%s)" % (n.ty, "*this" if n.obj is None else self.e(n.obj))
         if b and b.startswith("list."):
@@ -144,6 +119,19 @@ class CppEmitter:
     def block(self, stmts, ind):
         for s in stmts: self.stmt(s, ind)
 
+    def cond(self, n):
+        """A condition without its outer parentheses (if ((a == b)) warns)."""
+        text = self.e(n)
+        if text.startswith("(") and text.endswith(")"):
+            depth = 0
+            for i, ch in enumerate(text):
+                depth += ch == "("
+                depth -= ch == ")"
+                if depth == 0 and i < len(text) - 1:
+                    return text
+            return text[1:-1]
+        return text
+
     def stmt(self, s, ind):
         k = s.kind
         if k == "var":
@@ -156,17 +144,17 @@ class CppEmitter:
             else: self.w(ind, "%s %s %s;" % (t, s.op, val))
         elif k == "expr": self.w(ind, self.e(s.expr) + ";")
         elif k == "if":
-            self.w(ind, "if (%s) {" % self.e(s.cond)); self.block(s.then, ind + 1)
+            self.w(ind, "if (%s) {" % self.cond(s.cond)); self.block(s.then, ind + 1)
             els = s.els
             while els is not None:
                 if len(els) == 1 and els[0].kind == "if":
                     n = els[0]
-                    self.w(ind, "} else if (%s) {" % self.e(n.cond)); self.block(n.then, ind + 1); els = n.els
+                    self.w(ind, "} else if (%s) {" % self.cond(n.cond)); self.block(n.then, ind + 1); els = n.els
                 else:
                     self.w(ind, "} else {"); self.block(els, ind + 1); els = None
             self.w(ind, "}")
         elif k == "while":
-            self.w(ind, "while (%s) {" % self.e(s.cond)); self.block(s.body, ind + 1); self.w(ind, "}")
+            self.w(ind, "while (%s) {" % self.cond(s.cond)); self.block(s.body, ind + 1); self.w(ind, "}")
         elif k == "for":
             self.tmp += 1; h = "hi%d" % self.tmp; v = mangle(s.var)
             self.w(ind, "for (int32_t %s = %s, %s = %s; %s < %s; %s++) {" % (v, self.e(s.lo), h, self.e(s.hi), v, h, v))
@@ -196,11 +184,16 @@ class CppEmitter:
             return "lrl::readList<%s>(%s, [&](const lrl::Json& %s) { return %s; })" % (ct(elem(t)), v, x, self.deser(elem(t), x, d + 1))
         return "%s::fromJson(%s)" % (t, v)
 
-    def field_ser_lines(self, c, ind, out="out"):
+    def field_ser_lines(self, c, ind, out="out", after_header=False):
         for i, f in enumerate(c.fields):
-            sep = "," if (i or c.kind in ("model", "command")) else ""
+            sep = "," if (i or after_header) else ""
             self.w(ind, '%s += "%s\\"%s\\":";' % (out, sep, f.name))
             self.w(ind, self.ser(out, f.ty, "m_" + f.name))
+
+    def field_load_lines(self, c, ind, target):
+        self.w(ind, "lrl::onlyKeys(d, {%s});" % ", ".join('"%s"' % k for k in json_keys(c)))
+        for f in c.fields:
+            self.w(ind, '%sm_%s = %s;' % (target, f.name, self.deser(f.ty, 'lrl::req(d, "%s")' % f.name)))
 
     # ------------------------------------------------------------ methods
     def param_decl(self, m, pt, pn):
@@ -222,7 +215,10 @@ class CppEmitter:
             init = self.e(f.init) if f.init is not None else self.default(f.ty)
             self.w(ind, "%s m_%s = %s;" % (ct(f.ty), f.name, init))
 
-    # ------------------------------------------------------------ classes
+    def ctor_params(self, c):
+        return "".join(", %s %s" % (ct(f.ty) if is_prim(f.ty) and f.ty != "string" else "const %s&" % ct(f.ty), mangle(f.name)) for f in c.fields)
+
+    # ------------------------------------------------------------ declarations
     def gen_class(self, c):
         n = c.name
         self.w(0, "class %s {" % n); self.w(0, "public:")
@@ -230,8 +226,9 @@ class CppEmitter:
         self.w(1, "void toJson(std::string& out) const {")
         self.w(2, "out += '{';"); self.field_ser_lines(c, 2); self.w(2, "out += '}';"); self.w(1, "}"); self.w(0, "")
         self.w(1, "static %s fromJson(const lrl::Json& d) {" % n)
+        self.w(2, "lrl::obj(d);")
         self.w(2, "%s c;" % n)
-        for f in c.fields: self.w(2, 'c.m_%s = %s;' % (f.name, self.deser(f.ty, 'lrl::req(d, "%s")' % f.name)))
+        self.field_load_lines(c, 2, "c.")
         self.w(2, "return c;"); self.w(1, "}"); self.w(0, "")
         for m in c.methods: self.method(m, 1)
         self.w(0, "};"); self.w(0, "")
@@ -240,9 +237,8 @@ class CppEmitter:
         n = c.name
         self.w(0, "class %s : public LedgerNotification, public lrl::NotificationIface {" % n)
         self.w(0, "public:")
-        params = "".join(", %s %s" % (ct(f.ty) if f.ty != "string" else "const std::string&", mangle(f.name)) for f in c.fields)
         inits = "".join(", m_%s(%s)" % (f.name, mangle(f.name)) for f in c.fields)
-        self.w(1, "%s(std::shared_ptr<const LedgerModel> model%s) : LedgerNotification(%s, model)%s {}" % (n, params, cstr(n), inits))
+        self.w(1, "%s(std::shared_ptr<const LedgerModel> model%s) : LedgerNotification(%s, model)%s {}" % (n, self.ctor_params(c), cstr(n), inits))
         for f in c.fields: self.w(1, "%s get%s() const { return m_%s; }" % (ct(f.ty), cap(f.name), f.name))
         terms = [cstr(n)]
         for f in c.fields:
@@ -255,111 +251,180 @@ class CppEmitter:
     def gen_command(self, c):
         n = c.name
         m = c.method("execute")
-        self.w(0, "class %s : public LedgerCommand, public lrl::CommandIface {" % n)
+        session = c.role == "session"
+        base = "LedgerSessionCommand" if session else "LedgerCommand"
+        model = (self.session if session else self.player).name
+        self.w(0, "class %s : public %s {" % (n, base))
         self.w(0, "public:")
-        params = "".join(", %s %s" % (ct(f.ty) if f.ty != "string" else "const std::string&", mangle(f.name)) for f in c.fields)
+        self.w(1, "inline static const std::string COMMAND_ID = %s;" % cstr(n)); self.w(0, "")
         inits = "".join(", m_%s(%s)" % (f.name, mangle(f.name)) for f in c.fields)
-        self.w(1, "%s(uint32_t modelId%s) : LedgerCommand(modelId, %s)%s {}" % (n, params, cstr(n), inits))
+        self.w(1, "%s(uint32_t modelID%s) : %s(modelID, COMMAND_ID)%s {}" % (n, self.ctor_params(c), base, inits))
         for f in c.fields: self.w(1, "%s get%s() const { return m_%s; }" % (ct(f.ty), cap(f.name), f.name))
         self.w(0, "")
-        self.w(1, "std::string serialize() const override {")
-        self.w(2, "std::string out;")
-        self.w(2, 'out += "{\\"m_modelID\\":" + std::to_string(m_wire ? m_wireModel : GetModelID()) + ",\\"m_timestamp\\":" + std::to_string(m_wire ? m_wireTs : GetTimestamp()) + ",\\"m_sequenceNumber\\":" + std::to_string(m_wire ? m_wireSeq : GetSequenceNumber()) + ",\\"m_commandID\\":\\"%s\\"";' % n)
-        self.field_ser_lines(c, 2)
-        self.w(2, "out += '}';"); self.w(2, "return out;"); self.w(1, "}")
-        self.w(1, "std::string ToJson() const override { return serialize(); }"); self.w(0, "")
-        self.w(1, "static std::shared_ptr<LedgerCommand> fromJson(const lrl::Json& d) {")
+        self.w(1, "std::string ToJson() const override {")
+        self.w(2, "std::string out = lrl::commandHeaderJson(GetModelID(), GetTimestamp(), GetSequenceNumber(), COMMAND_ID);")
+        self.field_ser_lines(c, 2, after_header=True)
+        self.w(2, "out += '}';"); self.w(2, "return out;"); self.w(1, "}"); self.w(0, "")
+        self.w(1, "static std::shared_ptr<%s> fromJson(const lrl::Json& d) {" % n)
         self.w(2, "std::shared_ptr<%s> c(new %s());" % (n, n))
-        for f in c.fields: self.w(2, 'c->m_%s = %s;' % (f.name, self.deser(f.ty, 'lrl::req(d, "%s")' % f.name)))
+        self.field_load_lines(c, 2, "c->")
+        self.w(2, "uint32_t modelID; uint64_t timestamp; int64_t sequence;")
+        self.w(2, "lrl::readCommandHeader(d, modelID, timestamp, sequence);")
+        self.w(2, "c->RestoreHeader(modelID, timestamp, sequence);")
         self.w(2, "return c;"); self.w(1, "}"); self.w(0, "")
-        self.w(1, "void setWire(uint32_t modelId, uint64_t ts, int64_t seq) override { m_wire = true; m_modelID = modelId; m_wireModel = modelId; m_wireTs = ts; m_wireSeq = seq; }")
-        self.w(1, "int64_t wireSequence() const override { return m_wire ? m_wireSeq : GetSequenceNumber(); }")
-        self.w(1, "uint64_t wireTimestamp() const override { return m_wire ? m_wireTs : GetTimestamp(); }")
-        self.w(1, "const std::string& commandId() const override { return GetCommandID(); }")
         self.w(0, "private:")
-        self.w(1, "%s() : LedgerCommand(0, %s) {}" % (n, cstr(n)))
-        self.w(1, "bool m_wire = false; uint32_t m_wireModel = 0; uint64_t m_wireTs = 0; int64_t m_wireSeq = -1;")
+        self.w(1, "%s() : %s(0, COMMAND_ID) {}" % (n, base))
         self.field_decls(c, 1); self.w(0, "")
-        mp = m.params
         self.w(1, "bool Execute(std::shared_ptr<LedgerModel> model, uint64_t timestamp, int64_t sequence) override {")
-        self.w(2, "return execute(static_cast<%s&>(*model), (int64_t)timestamp, sequence);" % self.model.name); self.w(1, "}"); self.w(0, "")
+        if session:
+            self.w(2, "return execute(static_cast<%s&>(*model), GetSeat(), (int64_t)timestamp, sequence);" % model)
+        else:
+            self.w(2, "return execute(static_cast<%s&>(*model), (int64_t)timestamp, sequence);" % model)
+        self.w(1, "}"); self.w(0, "")
         self.method(m, 1, "execute")
         self.w(0, "};"); self.w(0, "")
 
-    def gen_model(self, c, cmds):
+    def gen_model(self, c):
         n = c.name
-        self.w(0, "class %s : public LedgerModel, public std::enable_shared_from_this<%s> {" % (n, n))
-        for k in cmds: self.w(0, "    friend class %s;" % k.name)
-        self.w(0, "    friend struct Game;")
+        player = c.role == "player"
+        base = "LedgerPlayerModel" if player else "LedgerModel"
+        self.w(0, "class %s : public %s, public std::enable_shared_from_this<%s> {" % (n, base, n))
+        for k in self.mod.of("command"): self.w(1, "friend class %s;" % k.name)
+        self.w(1, "friend class GameImpl;")
         self.w(0, "public:")
-        self.w(1, "std::string serialize() const {")
-        self.w(2, 'std::string out = "{\\"m_modelID\\":" + std::to_string(GetModelID()) + ",\\"m_timestamp\\":" + std::to_string(GetTimestamp()) + ",\\"m_totalCommandsExecuted\\":" + std::to_string(GetTotalCommandsExecuted());')
-        self.field_ser_lines(c, 2); self.w(2, "out += '}';"); self.w(2, "return out;"); self.w(1, "}")
-        self.w(1, "std::string ToJson() const override { return serialize(); }"); self.w(0, "")
+        self.w(1, "std::string ToJson() const override {")
+        self.w(2, "std::string out = %s();" % ("PlayerJsonPrefix" if player else "LedgerJsonPrefix"))
+        self.field_ser_lines(c, 2, after_header=True); self.w(2, "out += '}';"); self.w(2, "return out;"); self.w(1, "}"); self.w(0, "")
         self.w(1, "static std::shared_ptr<%s> fromState(const lrl::Json& d) {" % n)
         self.w(2, "std::shared_ptr<%s> c = std::make_shared<%s>();" % (n, n))
-        self.w(2, 'int64_t mid = lrl::toLong(lrl::req(d, "m_modelID")), ts = lrl::toLong(lrl::req(d, "m_timestamp")), total = lrl::toLong(lrl::req(d, "m_totalCommandsExecuted"));')
-        self.w(2, 'if (mid < 0 || mid > 4294967295LL || ts < 0 || total < 0) throw lrl::JsonError("bad ledger header");')
-        self.w(2, "c->SetModelID((unsigned int)mid); c->SetTimestamp((uint64_t)ts);")
-        self.w(2, "while ((int64_t)c->GetTotalCommandsExecuted() < total) c->IncreaseCommandsExecutedCount();")
-        for f in c.fields: self.w(2, 'c->m_%s = %s;' % (f.name, self.deser(f.ty, 'lrl::req(d, "%s")' % f.name)))
+        if player:
+            if self.session:
+                self.w(2, "c->RestorePlayer(d, [](const lrl::Json& s) { return std::shared_ptr<LedgerModel>(%s::fromState(s)); });" % self.session.name)
+            else:
+                self.w(2, 'c->RestorePlayer(d, [](const lrl::Json&) -> std::shared_ptr<LedgerModel> { throw lrl::JsonError("this game has no sessions"); });')
+        else:
+            self.w(2, "uint32_t modelID; uint64_t timestamp, total;")
+            self.w(2, "lrl::readLedgerHeader(d, modelID, timestamp, total);")
+            self.w(2, "c->RestoreLedger(modelID, timestamp, total);")
+        self.field_load_lines(c, 2, "c->")
         self.w(2, "return c;"); self.w(1, "}"); self.w(0, "")
         for m in c.methods:
             if m.const or m.static: self.method(m, 1)
+        if player and self.session:
+            s = self.session.name
+            self.w(0, "protected:")
+            self.w(1, "bool SessionChanged(const LedgerModel& session, int32_t seat) override { return sessionChanged(static_cast<const %s&>(session), seat); }" % s)
+            if c.method("sessionJoined"):
+                self.w(1, "void SessionJoined(const LedgerModel& session, int32_t seat) override { sessionJoined(static_cast<const %s&>(session), seat); }" % s)
+            self.w(0, "")
         self.w(0, "private:")
         self.field_decls(c, 1); self.w(0, "")
         for m in c.methods:
             if not (m.const or m.static): self.method(m, 1)
         self.w(0, "};"); self.w(0, "")
 
-    def generate(self):
-        self.model = [c for c in self.mod.classes if c.kind == "model"][0]
-        cmds = [c for c in self.mod.classes if c.kind == "command"]
-        self.w(0, "// GENERATED by generator/lrlgen.py from %s -- do not edit." % self.src)
+    def dispatch(self, cmds, ret, ind):
+        self.w(ind, "try {")
+        self.w(ind + 1, 'std::string id = lrl::toStr(lrl::req(lrl::obj(json), "m_commandID"));')
+        for c in cmds:
+            self.w(ind + 1, 'if (id == %s::COMMAND_ID) return %s::fromJson(json);' % (c.name, c.name))
+        self.w(ind + 1, 'error = "unknown command id";')
+        self.w(ind + 1, "return nullptr;")
+        self.w(ind, '} catch (const lrl::JsonError& e) { error = std::string("command invalid: ") + e.what(); return nullptr; }')
+
+    def gen_game(self):
+        p, s, d = self.player.name, self.session, self.data.name
+        self.w(0, "// ---------------------------------------------------------------- what the framework uses")
+        self.w(0, "class GameImpl : public LedgerGame {")
+        self.w(0, "public:")
+        self.w(1, "std::string DefaultDataJson() const override { std::string out; %s().toJson(out); return out; }" % d)
+        self.w(1, "void LoadData(const lrl::Json& json) const override { dataSlot() = std::make_shared<const %s>(%s::fromJson(json)); }" % (d, d))
+        self.w(1, "std::shared_ptr<LedgerPlayerModel> CreatePlayer(uint32_t playerID) const override {")
+        self.w(2, "std::shared_ptr<%s> player = std::make_shared<%s>();" % (p, p))
+        self.w(2, "player->SetModelID(playerID);"); self.w(2, "player->initialSetup();"); self.w(2, "return player;"); self.w(1, "}")
+        self.w(1, "std::shared_ptr<LedgerPlayerModel> LoadPlayer(const lrl::Json& state) const override { return %s::fromState(state); }" % p)
+        self.w(1, "std::shared_ptr<LedgerCommand> CreateGameCommand(const lrl::Json& json, std::string& error) const override {")
+        self.dispatch(self.mod.of("command", "player"), "LedgerCommand", 2)
+        self.w(1, "}")
+        if s:
+            self.w(1, "bool HasSessions() const override { return true; }")
+            self.w(1, "std::shared_ptr<LedgerModel> CreateSession(uint32_t sessionID, int32_t seats) const override {")
+            self.w(2, "std::shared_ptr<%s> session = std::make_shared<%s>();" % (s.name, s.name))
+            self.w(2, "session->SetModelID(sessionID);"); self.w(2, "session->initialSetup(seats);"); self.w(2, "return session;"); self.w(1, "}")
+            self.w(1, "std::shared_ptr<LedgerModel> LoadSession(const lrl::Json& state) const override { return %s::fromState(state); }" % s.name)
+            self.w(1, "std::shared_ptr<LedgerSessionCommand> CreateSessionCommand(const lrl::Json& json, std::string& error) const override {")
+            self.dispatch(self.mod.of("command", "session"), "LedgerSessionCommand", 2)
+            self.w(1, "}")
+        cheats = [c.name for c in self.mod.of("command") if c.cheat]
+        self.w(1, "static bool IsCheat(const std::string& id) { return %s; }" % (" || ".join('id == "%s"' % x for x in cheats) or "false"))
+        self.w(0, "};"); self.w(0, "")
+
+    # ------------------------------------------------------------ files
+    def header(self, includes):
+        self.w(0, "// GENERATED by generator/build_models.py from %s -- do not edit." % self.src)
         self.w(0, "#pragma once")
-        for h in ["ledger/LedgerModel.h", "ledger/LedgerCommand.h", "ledger/LedgerNotification.h", "lrl_runtime.h"]:
-            self.w(0, '#include "%s"' % h)
-        self.w(0, ""); self.w(0, "namespace %s {" % self.ns); self.w(0, "")
+        for h in includes: self.w(0, "#include %s" % (h if h.startswith("<") else '"%s"' % h))
+        self.w(0, "")
+
+    def logic(self):
+        self.header(["ledger/LedgerGame.h", "ledger/LedgerNotification.h", "ledger/LrlRuntime.h", "data/game_data.h", "<memory>", "<string>", "<vector>"])
+        self.w(0, "namespace %s {" % self.ns); self.w(0, "")
         for k in self.mod.consts:
             self.w(0, "const %s %s = %s;" % (ct(k.ty), k.name, self.e(k.expr)))
         self.w(0, "")
-        for c in self.mod.classes:
-            if c.kind == "class": self.gen_class(c)
-            elif c.kind == "notification": self.gen_notification(c)
-            elif c.kind == "model": self.gen_model(c, cmds)
-            elif c.kind == "command": self.gen_command(c)
-        m = self.model
-        self.w(0, "// ---------------------------------------------------------------- registry")
-        self.w(0, "struct Game {")
-        self.w(1, "typedef %s Model;" % m.name)
-        self.w(1, "static std::shared_ptr<LedgerModel> createModel(uint32_t modelId, uint64_t now) {")
-        self.w(2, "std::shared_ptr<%s> m = std::make_shared<%s>();" % (m.name, m.name))
-        self.w(2, "m->SetModelID(modelId); m->SetTimestamp(now); m->initialSetup((int64_t)now);"); self.w(2, "return m;"); self.w(1, "}")
-        self.w(1, "static std::shared_ptr<LedgerModel> loadModel(const lrl::Json& state) { return %s::fromState(state); }" % m.name)
-        self.w(1, "static std::string serialize(const LedgerModel& m) { return static_cast<const %s&>(m).serialize(); }" % m.name)
-        self.w(1, "static bool isCheat(const std::string& id) { return %s; }" % (" || ".join('id == "%s"' % c.name for c in cmds if c.cheat) or "false"))
-        self.w(1, "// LedgerNotification has no describe(): dispatch on the event id")
-        self.w(1, "static std::string describe(const std::string& id, const LedgerNotification& n) {")
-        for c in self.mod.classes:
-            if c.kind == "notification": self.w(2, 'if (id == "%s") return static_cast<const %s&>(n).describe();' % (c.name, c.name))
-        self.w(2, 'return id;'); self.w(1, "}")
-        self.w(1, "// returns null and sets err on failure; unknown id => err == \"unknown command id\"")
-        self.w(1, "static std::shared_ptr<LedgerCommand> createCommand(const lrl::Json& d, std::string& err) {")
-        self.w(2, "try {")
-        self.w(3, 'std::string cid = lrl::toStr(lrl::req(d, "m_commandID"));')
-        self.w(3, "std::shared_ptr<LedgerCommand> c;")
-        first = True
-        for c in cmds:
-            self.w(3, '%sif (cid == "%s") c = %s::fromJson(d);' % ("" if first else "else ", c.name, c.name)); first = False
-        self.w(3, 'else { err = "unknown command id"; return nullptr; }')
-        self.w(3, 'int64_t mid = lrl::toLong(lrl::req(d, "m_modelID")), ts = lrl::toLong(lrl::req(d, "m_timestamp")), seq = lrl::toLong(lrl::req(d, "m_sequenceNumber"));')
-        self.w(3, 'if (mid < 0 || mid > 4294967295LL || ts < 0 || seq < -1) { err = "bad command header"; return nullptr; }')
-        self.w(3, "dynamic_cast<lrl::CommandIface*>(c.get())->setWire((uint32_t)mid, (uint64_t)ts, seq);")
-        self.w(3, "return c;")
-        self.w(2, "} catch (const lrl::JsonError& e) { err = std::string(\"command body invalid: \") + e.what(); return nullptr; }")
-        self.w(1, "}")
-        self.w(0, "};"); self.w(0, ""); self.w(0, "} // namespace %s" % self.ns)
-        return "\n".join(self.out) + "\n"
+        for k in self.mod.of("class"): self.gen_class(k)
+        for k in self.mod.of("notification"): self.gen_notification(k)
+        for k in self.mod.classes:
+            if k.kind == "model" or k.kind == "command":
+                self.w(0, "class %s;" % k.name)
+        self.w(0, "")
+        if self.session:
+            self.gen_model(self.session)
+            for k in self.mod.of("command", "session"): self.gen_command(k)
+        self.gen_model(self.player)
+        for k in self.mod.of("command", "player"): self.gen_command(k)
+        self.gen_game()
+        self.w(0, "} // namespace %s" % self.ns); self.w(0, "")
+        self.w(0, "namespace ledger_generated {")
+        self.w(0, "inline const LedgerGame& Game() { static %s::GameImpl game; return game; }" % self.ns)
+        self.w(0, "}")
+        return self.text()
+
+    def data_file(self):
+        c = self.data
+        self.header(["ledger/LrlRuntime.h", "<memory>", "<string>"])
+        self.w(0, "namespace %s {" % self.ns); self.w(0, "")
+        self.w(0, "// read-only for the rules (data().field); the worker loads the values of its data version")
+        self.gen_class(c)
+        self.w(0, "inline std::shared_ptr<const %s>& dataSlot() { static std::shared_ptr<const %s> current = std::make_shared<const %s>(); return current; }" % (c.name, c.name, c.name))
+        self.w(0, "inline const %s& data() { return *dataSlot(); }" % c.name); self.w(0, "")
+        self.w(0, "} // namespace %s" % self.ns)
+        return self.text()
+
+    def server(self):
+        self.header(["logic/game_logic.h"])
+        r = self.referee
+        self.w(0, "namespace %s {" % self.ns); self.w(0, "")
+        if r:
+            s = self.session.name
+            self.w(0, "class %s : public LedgerReferee {" % r.name)
+            self.w(0, "public:")
+            self.w(1, "int32_t Seats() const override { return seats(); }")
+            self.w(1, "bool CanAct(const LedgerModel& session, int32_t seat) const override { return canAct(static_cast<const %s&>(session), seat); }" % s)
+            self.w(1, "std::string Result(const LedgerModel& session) const override { return result(static_cast<const %s&>(session)); }" % s)
+            self.w(0, "")
+            for m in r.methods: self.method(m, 1)
+            self.w(0, "};"); self.w(0, "")
+        self.w(0, "} // namespace %s" % self.ns); self.w(0, "")
+        self.w(0, "namespace ledger_generated {")
+        if r:
+            self.w(0, "inline const LedgerReferee* Referee() { static %s::%s referee; return &referee; }" % (self.ns, r.name))
+        else:
+            self.w(0, "inline const LedgerReferee* Referee() { return nullptr; }")
+        self.w(0, "}")
+        return self.text()
 
 def emit(mod, src):
-    return CppEmitter(mod, src).generate()
+    """{"logic": {path: text}, "data": {...}, "server": {...}} with paths relative to each folder."""
+    e = CppEmitter(mod, src)
+    return {"logic": {"game_logic.h": e.logic()}, "data": {"game_data.h": e.data_file()}, "server": {"game_server.h": e.server()}}

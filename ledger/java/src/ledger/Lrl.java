@@ -33,6 +33,15 @@ public final class Lrl {
         return (Map<String, Object>) o;
     }
 
+    /** Strict loading: a key that is not one of `keys` rejects the JSON (a field the rules do not know is not ignored). */
+    public static void onlyKeys(Map<String, Object> d, String... keys) {
+        for (String k : d.keySet()) {
+            boolean known = false;
+            for (String key : keys) known = known || key.equals(k);
+            if (!known) throw new JsonError("unknown field " + k);
+        }
+    }
+
     public static Object req(Map<String, Object> d, String k) {
         if (!d.containsKey(k)) throw new JsonError("missing field " + k);
         return d.get(k);
@@ -46,6 +55,7 @@ public final class Lrl {
         return x;
     }
 
+    public static long toUint32(Object v) { return num(v, 0, 4294967295L, "id"); }
     public static int toInt(Object v) { return (int) num(v, Integer.MIN_VALUE, Integer.MAX_VALUE, "int"); }
     public static long toLong(Object v) { return num(v, Long.MIN_VALUE, Long.MAX_VALUE, "long"); }
     public static boolean toBool(Object v) { if (!(v instanceof Boolean)) throw new JsonError("bad bool"); return (Boolean) v; }

@@ -22,7 +22,7 @@ _ESC = {'"': '\\"', "\\": "\\\\", "\b": "\\b", "\f": "\\f", "\n": "\\n", "\r": "
 
 
 def json_str(s):
-    """Same escaping as lrl::jsonStr in cpp/lrl/lrl_runtime.h (and the Java port)."""
+    """Same escaping as lrl::jsonStr in ledger/cpp/include/ledger/LrlRuntime.h (and the Java port)."""
     out = ['"']
     for ch in s:
         if ch in _ESC:
@@ -63,6 +63,27 @@ def to_str(v):
     if type(v) is not str or len(v) > 1 << 20:
         raise JsonError("bad string")
     return v
+
+
+def to_uint32(v):
+    return _int(v, 0, 4294967295, "id")
+
+
+def read_command_header(d):
+    """(model id, timestamp, sequence) of a command JSON."""
+    model_id, timestamp, sequence = to_uint32(req(d, "m_modelID")), to_long(req(d, "m_timestamp")), to_long(req(d, "m_sequenceNumber"))
+    if timestamp < 0 or sequence < -1:
+        raise JsonError("bad command header")
+    return model_id, timestamp, sequence
+
+
+def only_keys(d, keys):
+    """Strict loading: a key that is not one of `keys` rejects the JSON (a field the rules do not know is not ignored)."""
+    if type(d) is not dict:
+        raise JsonError("expected object")
+    for key in d:
+        if key not in keys:
+            raise JsonError("unknown field %s" % key)
 
 
 def req(d, key):

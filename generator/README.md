@@ -1,36 +1,48 @@
 # LRL generator
 
-LRL (Ledger Rules Language) is a small, statically checked language for game rules: model, commands and notifications are
-written once and `lrlgen.py` translates them into **C++**, **Java** and **Python** code built on the ledger framework of each
-language (`cpp/`, `java/`, `python/` in the repository root). `sample/chess/` is the worked example.
+LRL (Ledger Rules Language) is a small, statically checked language for game rules. A game is written once in LRL
+and `build_models.sh` translates it into **C++**, **Java** and **Python** code built on the ledger framework of each
+language (`ledger/cpp`, `ledger/java`, `ledger/python`). Any of the three can be the game client's or the server's
+(the server runs the language of `LEDGER_RUNTIME`), and they give byte-identical states. `game_chess/` is the sample.
 
 ```
-lrlgen.py rules.lrl [--python OUT.py] [--java OUTDIR] [--cpp OUT.h]
-python3 lrl_front.py rules.lrl          # parse + check only
-python3 tests/checker_tests.py          # checker negative tests
+./build_models.sh --pathToGameLogic game_chess --cpp       # or --java, --python, --all (several at once are fine)
+./build_models.sh --pathToGameLogic game_chess             # no language: only check every logic x data version
+python3 generator/tests/checker_tests.py                   # checker tests
 ```
 
-## The rules language (LRL)
-Small, statically checked, designed to translate 1:1: `int`/`long`/`bool`/`string`, `list<T>`, classes, `const` methods,
-`model`, `command`, `notification`, `cheat command`. Integer `/` and `%` truncate toward zero in all targets. The checker rejects
-what would behave differently per language: const methods that modify state or call mutators, returning internal references
-(`return` a local, `new`, or `.copy()`), aliasing by assignment (`Box q = b;` needs `.copy()`), reading other classes' private fields, etc.
+## A game's folders
+```
+<game>/logic/<version>/*.lrl     the rules: models, commands, classes (one folder per logic version, e.g. 1.0.0)
+<game>/data/<id>/*.lrl           the data: one `data` declaration with the values the rules read (e.g. 2026_12_28)
+<game>/server/<version>/*.lrl    the server's rules for that logic version: the `referee` of multiplayer sessions
+<game>/generated/<language>/{logic,data,server}/...     written by build_models.sh (do not edit; commit it)
+```
+Every logic version is checked with every data version (a player may be on any pair). The output files have fixed
+names, so the framework finds them for any game: C++ `logic/<v>/game_logic.h`, `data/<id>/game_data.h`,
+`server/<v>/game_server.h`; Python `game_logic.py`, `game_data.py`, `game_server.py`; Java `<module>/GameLogic.java`,
+`<module>/<Data>.java`, `<module>/<Referee>.java` and `ledger_generated/LogicEntry.java` / `ServerEntry.java`.
 
-Inheritance generated per target:
-
+## Inheritance generated per target
 | LRL | C++ | Java | Python |
 |---|---|---|---|
-| `model` | `: LedgerModel` (const methods public, mutators private + `friend` commands) | `extends ledger.LedgerModel`, clients get a generated read-only `ChessModelView` | `LedgerModel` + generated read-only view proxy |
+| `player model` | `: LedgerPlayerModel` (const methods public, mutators private + `friend` commands) | `extends LedgerPlayerModel`, clients get a read-only `<Name>View` | `LedgerPlayerModel` + read-only view |
+| `session model` | `: LedgerModel` | `extends LedgerModel` | `LedgerModel` |
 | `command` | `: LedgerCommand` | `extends LedgerCommand` | `LedgerCommand` |
+| `session command` | `: LedgerSessionCommand` (has the seat) | `extends LedgerSessionCommand` | `LedgerSessionCommand` |
 | `notification` | `: LedgerNotification` | `extends LedgerNotification` | `LedgerNotification` |
+| `data` | value class, `data()` | class, `current()` | class, `data()` |
+| `referee` | `: LedgerReferee` | `implements ledger.Referee` | `Referee` |
 
-Const is enforced by the compiler in C++ (clients hold `shared_ptr<const ChessModel>`), by the view interface in Java and by a view
-proxy in Python (`sample/chess/tests/const_probe/` proves a mutator cannot be reached from a client in each language).
+Const is enforced by the compiler in C++ (clients hold `shared_ptr<const ...>`), by the view interface in Java and by
+a view proxy in Python.
 
 # Writing rules in LRL
 
-A rules file is `module <name>;` followed by constants and declarations. `sample/chess/chess.lrl` is the worked example; copy its structure.
-Comments are `//` and `/* */`. Statements end in `;`, blocks use `{}`. Run `python3 generator/lrl_front.py path/to/x.lrl` to only parse + check (prints `ok` or the first error with its line).
+Every file is `module <name>;` followed by constants and declarations; all files of a logic, data and server
+folder form one unit. `game_chess/` is the worked example; copy its structure. Comments are `//` and `/* */`.
+Statements end in `;`, blocks use `{}`. `./build_models.sh --pathToGameLogic <game>` checks everything (prints the
+first error with its file and line).
 
 ## Types
 | LRL | C++ | Java | Python |
@@ -52,10 +64,22 @@ const int WHITE = 1;                       // constants: any expression of earli
 const list<int> DIRS = [8, -8, 1, -1];     // list literals must be non-empty; use new list<int>() for empty
 
 class Position { ... }                     // plain data + logic, usable as a field type / list element
-notification MoveMade { int move; long spentMs; }   // fields only, no methods; created by the model with notify(...)
-model ChessModel { ... }                   // exactly ONE per file: the ledger state
-command MoveCommand { int move; bool execute(ChessModel model, long timestamp, long sequence) { ... } }
-cheat command SetupPositionCommand { ... } // like command, but servers refuse it unless started with --allow-cheats
+notification MoveMade { int move; }        // fields only, no methods; created by a model with notify(...)
+player model ChessPlayer { ... }           // exactly ONE: the player's state, what a sync verifies
+session model ChessMatch { ... }           // at most one: the state players share in a multiplayer session
+command BuyItem { int item = 0; bool execute(ChessPlayer player, long timestamp, long sequence) { ... } }
+session command ChessMove { int targetIndex = 0; bool execute(ChessMatch match, int seat, long timestamp, long sequence) { ... } }
+cheat command GiveCoins { ... }            // like command, but servers refuse it unless started with --allow-cheats
+
+// in <game>/data/<id>/:
+data ChessData { bool CastleAllowed = true; int PointsForWin = 3; }   // literal values only; read with data().PointsForWin
+
+// in <game>/server/<version>/:
+referee ChessReferee {                     // const methods only, no fields: the server's rules for a session
+    const int seats() { return 2; }                         // players per session (matchmaking groups this many)
+    const bool canAct(ChessMatch match, int seat) { ... }   // may this seat post an action now?
+    const string result(ChessMatch match) { ... }           // "ongoing", or how the session ended (any other text)
+}
 ```
 
 ## Classes and models
@@ -70,13 +94,22 @@ class Box {
 ```
 * `new Box()` creates a default-initialised object (no constructor arguments). `new list<int>()` is empty, `new list<int>(64, 0)` has 64 copies of `0`
   (element type must be primitive). Lists: `size() add(x) clear() removeLast() copy()`, indexing `xs[i]` (negative/out-of-range index throws).
-* Methods have typed parameters and a return type or `void`. Name clash with the reserved `copy serialize describe toJson fromJson` is an error.
-* `model`: its **non-const methods are the only way state changes**; they are reachable only from commands. Const methods are the read-only API that
-  clients and UIs see. It must define `void initialSetup(long timestamp)`. Inside non-const methods `notify(new MoveMade(...))` publishes an
-  event (arguments in field order). `notify` is not allowed in const methods or outside the model.
-* `command`: fields are the payload (serialized on the wire); the only method is `bool execute(<Model> model, long timestamp, long sequence)`.
+* Methods have typed parameters and a return type or `void`. Name clash with the reserved `copy serialize describe toJson fromJson view data` is an error.
+* Models: their **non-const methods are the only way state changes**; they are reachable only from commands. Const methods are the read-only API that
+  clients and UIs see. Inside non-const methods `notify(new MoveMade(...))` publishes an event (arguments in field order).
+* `player model`: must define `void initialSetup()` (a new player). With a session model it must also define
+  `bool sessionChanged(<Session> session, int seat)`, called after every action applied to one of the player's
+  sessions: update the player (points...) and return false to end the session for it. Optional
+  `void sessionJoined(<Session> session, int seat)` runs when the player joins one. The session is read-only there.
+* `session model`: must define `void initialSetup(int seats)`. The framework keeps the player's sessions in the player model and
+  handles joining and applying actions (`JoinSession`, `ApplySessionAction`, see `server/README.md`); the server keeps its own copy.
+* `command`: fields are the payload (serialized on the wire); the only method is `bool execute(<PlayerModel> player, long timestamp, long sequence)`.
+  `session command`: `bool execute(<SessionModel> session, int seat, long timestamp, long sequence)`, where `seat` is who acts.
   Return `true` on success. Returning `false` = "failed": it still consumes a sequence number, so it must not have changed the model.
   Time must only be derived from `timestamp` (never a wall clock); there is no randomness - add a deterministic one to the model if needed.
+* `data`: fields with literal values (primitives or lists of them), no methods. Anything may read `data().Field`; nothing may change it.
+  Each data folder gives the values of one data version; a player selects its data and logic with `SelectDataAndVersion`.
+* `referee`: only the server builds it, so a player cannot change it. Its methods are const and get the session read-only.
 
 ## Statements and expressions
 ```
@@ -98,10 +131,11 @@ C++ copies objects, Java/Python share references, so LRL only allows what means 
 6. All paths of a non-void method must return; no variable redeclaration; conditions must be `bool`; no comparing lists/objects with `==`.
 
 ## Workflow for changing the game
-(paths relative to `sample/chess/`, use the same layout for a new game) 1. Edit `chess.lrl`. 2. `scripts/build_all.sh` (a rules error stops here with a line number). 3. Update `tests/make_rules_spec.py` with new scenarios,
-run it, **review every printed result by hand** (it computes expectations with the Python build, so a wrong rule would otherwise just be recorded),
-commit `rules_spec.json`. 4. `scripts/test_all.sh`. Never edit `build/`.
-Changing field names/order of a model or command changes the wire format and state hash for every language at once (by design).
+1. Add a new logic (or data) version folder; never change a published one (players are replayed with it).
+2. `./build_models.sh --pathToGameLogic <game> --all` (a rules error stops here with the file and line).
+3. `server/tests/run_tests.sh` (the C++, Java and Python builds must give the same bytes: `test_runtimes.py`).
+Never edit `generated/`. Changing field names/order of a model or command changes the wire format and state for
+every language at once (by design). JSON loading is strict: a field the rules do not know rejects the JSON.
 
 
 # Maintaining the parser and generator
@@ -109,11 +143,16 @@ Changing field names/order of a model or command changes the wire format and sta
 ## Pipeline and files
 ```
 source text --lex()--> tokens --Parser--> AST (N nodes, ClassDecl/Method/Field/ConstDecl, Module)
-            --Checker--> same AST, annotated --emit_python/java/cpp--> text      (generator/lrlgen.py drives it)
+            --Checker--> same AST, annotated --emit_python/java/cpp--> files     (generator/build_models.py drives it)
 ```
-* `lrl_front.py`: `TOKEN_RE` + `KEYWORDS` (lexer), `Parser` (recursive descent, C precedence in `LEVELS`), `Checker`. Errors are `LrlError` with a line number.
-* `emit_common.py`: tree walker and shared helpers. `emit_<lang>.py`: one class each with `e()` (expressions), `stmt()` (statements), `gen_class/gen_notification/gen_command/gen_model`, and `generate()` that writes the registry.
-* Runtime support the emitted code calls: `python/lrl_support.py` (`idiv imod ix json_str to_int ... req`), `java/src/ledger/Lrl.java`, `cpp/lrl/lrl_runtime.h`.
+* `lrl_front.py`: `TOKEN_RE` + `KEYWORDS` (lexer), `Parser` (recursive descent, C precedence in `LEVELS`), `Checker`, and the shared
+  analyses (`walk_nodes`, `mutated_fixpoint`). `parse_files` places declarations by folder (logic, data, server); `check_unit` checks one
+  logic + data + server unit. Errors are `LrlError` with the file and line.
+* `emit_common.py`: shared helpers (the JSON keys of every declaration). `emit_<lang>.py`: one class each with `e()` (expressions), `stmt()`
+  (statements), `gen_class/gen_notification/gen_command/gen_model`, and `emit(mod, src)` that returns the logic, data and server files.
+* Runtime support the emitted code calls: `ledger/python/lrl_support.py` (`idiv imod ix json_str to_int ... req only_keys`),
+  `ledger/java/src/ledger/Lrl.java`, `ledger/cpp/include/ledger/LrlRuntime.h`. The framework classes the generated code extends
+  (`LedgerGame`, `LedgerPlayerModel`, `LedgerSessionCommand`, `LedgerReferee`, the built-in commands) are in each language's `ledger/`.
 
 ## AST reference
 Expression kinds (`N.kind`): `int long bool str name field index un bin cond new listlit call`. Statement kinds: `var assign expr if while for return break continue`.
@@ -134,9 +173,11 @@ on calls `builtin` (`notify copy list.add str len ...`), or `method`, `target_cl
 * **Python:** `/ %` -> `idiv/imod`; list index -> `ix()` (rejects negatives); names that collide with Python keywords/builtins are suffixed `_` (`RESERVED`); fields are `self._name`.
 * **Java:** lists are `ArrayList<Boxed>`, so reads are wrapped in an unboxing cast (`(int)xs.get(i)`) to keep `==` numeric; string `==` becomes `.equals`; `for` evaluates its upper bound once (`hiN`); everything lives in nested classes of one outer class so private access matches LRL's rule; the model's `ViewImpl` exposes only const methods.
 * **C++:** value semantics; fields are `m_name`; mutators are private with `friend` commands; parameter passing is decided by `mutated_fixpoint()` (a parameter is `T&` only if the callee, transitively, may modify it, otherwise `const T&`) - if you add a construct that can modify a parameter, teach this analysis about it; indexing uses `.at()`; `LedgerNotification` has no `describe()`, so events are described via `Game::describe(id, n)`; integer `/ %` use `lrl::idiv/imod`.
-* All three: canonical JSON must be byte-identical (field order = declaration order, same string escaping, no whitespace). `conformance.py` compares `/state` across servers; do not "pretty print".
+* All three: canonical JSON must be byte-identical (field order = declaration order, same string escaping, no whitespace). `server/tests/test_runtimes.py` compares the workers of every language; do not "pretty print".
 
 ## Verifying a generator change
-1. `python3 generator/tests/checker_tests.py` (checker) -> 2. `sample/chess/scripts/build_all.sh` (all three must still compile) -> 3. `sample/chess/scripts/test_all.sh` (rules spec in every language, byte-identical state, 3x3 client/server matrix, determinism of generation).
-Debug tip: generated code is readable; diff `sample/chess/build/*` before/after your change (`git diff --no-index` on two copies). If only one language fails a shared scenario, the bug is in that emitter or its runtime helper; if all three fail, it is in the rules or the checker.
+1. `python3 generator/tests/checker_tests.py` (checker) -> 2. `./build_models.sh --pathToGameLogic game_chess --all` and
+`--pathToGameLogic server/tests/game_tally --all` -> 3. `python3 server/tests/test_runtimes.py` (every language compiles and gives the same
+bytes) -> 4. `server/tests/run_tests.sh` (the server with all of it).
+Debug tip: generated code is readable and committed; `git diff game_chess/generated` shows what your change did. If only one language fails a shared scenario, the bug is in that emitter or its runtime helper; if all three fail, it is in the rules or the checker.
 Stay conservative: every new feature must be implemented and tested in all three emitters in the same change, otherwise the "single source of truth" guarantee is lost.

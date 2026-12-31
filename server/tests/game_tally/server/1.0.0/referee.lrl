@@ -1,0 +1,15 @@
+// The server's rules for a tally session: three seats, only the seat whose turn it is acts.
+module tally;
+
+referee TallyReferee {
+    const int seats() { return 3; }
+
+    const bool canAct(Table table, int seat) {
+        return table.getTurn() == seat;
+    }
+
+    const string result(Table table) {
+        if (table.getWinner() < 0) { return "ongoing"; }
+        return "seat " + str(table.getWinner());
+    }
+}

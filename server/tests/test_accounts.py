@@ -49,7 +49,7 @@ def matchmake(first, second):
     status, reply = second.request_match()
     assert reply.get("status") == "matched", reply
     first.catch_up(), second.catch_up()
-    return reply["matchId"]
+    return reply["sessionId"]
 
 
 def test_identities(api, game):
@@ -133,13 +133,13 @@ def test_devices(api, game, admin, desktop, phone):
     match_id = matchmake(desktop, enemy)
     phone.reload()  # the phone was signed in before the match: it catches up
     phone.catch_up()
-    check("the phone sees the match the desktop started", match_id in phone.ongoing())
+    check("the phone sees the session the desktop joined", match_id in phone.sessions())
 
     desktop.move(match_id, 12, 28)     # e2-e4 on the desktop, posted, not synced
     enemy.catch_up()
     enemy.move(match_id, 52, 36)       # e7-e5
     seen = {name: d.wait(2) for name, d in (("desktop", desktop), ("phone", phone))}
-    check("both devices get the opponent's move", all(any(m.get("matchId") == match_id and m.get("type") == "move" for m in msgs)
+    check("both devices get the opponent's action", all(any(m.get("sessionId") == match_id and m.get("type") == "action" for m in msgs)
                                                       for msgs in seen.values()), seen)
     check("the inbox gives each message to a device once", desktop.wait(0) == [] and phone.wait(0) == [])
 
@@ -148,7 +148,7 @@ def test_devices(api, game, admin, desktop, phone):
     check("the desktop has unsynced commands", len(stale) > 0)
     phone.reload()
     applied = phone.catch_up()
-    check("the phone applies the desktop's posted move and the reply", [m["ply"] for _, m in applied] == [0, 1], applied)
+    check("the phone applies the desktop's posted action and the reply", [a["index"] for _, a in applied] == [0, 1], applied)
     phone.move(match_id, 3, 39)        # Qd1-h5 on the phone
     status, reply = phone.sync()
     check("the phone syncs", status == 200, reply)
@@ -179,7 +179,7 @@ def test_devices(api, game, admin, desktop, phone):
     status, reply = desktop.sync()
     check("the desktop syncs the end of the game", status == 200, reply)
     phone.resume()
-    check("the phone has the result too", phone.state == desktop.state and phone.model["m_totalPoints"] == 3)
+    check("the phone has the result too", phone.state == desktop.state and phone.model["totalPoints"] == 3)
     enemy.catch_up()
     status, reply = enemy.sync()
     check("the opponent syncs", status == 200, reply)
@@ -192,14 +192,14 @@ def test_devices(api, game, admin, desktop, phone):
         ok, posted, _ = device.move(match2, frm, to)
         assert ok and posted[0] == 200, posted
     phone.catch_up()
-    check("the phone lost that game locally", phone.match(match2) is None)
+    check("the phone lost that game locally", phone.session(match2) is None)
     # the phone is lost before it syncs: the desktop must still get that game (and its points)
     check("the desktop has nothing to reload (the phone never synced)", desktop.resume() is False)
     desktop.catch_up()
     status, reply = desktop.sync()
-    check("the desktop replays the finished game it never started", status == 200 and match2 in desktop.started, reply)
+    check("the desktop replays the finished game it never joined", status == 200 and match2 in desktop.joined, reply)
     info = admin.player(desktop.id)
-    check("the stored state has both games", desktop.state == info["state"] and desktop.model["m_totalPoints"] == 3 + 0)
+    check("the stored state has both games", desktop.state == info["state"] and desktop.model["totalPoints"] == 3 + 0)
     enemy2.catch_up()
     enemy2.sync()
     replay = admin.replay(desktop.id)

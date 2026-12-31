@@ -1,0 +1,63 @@
+// Tally: a test game for sessions of more than two players (the server's tests use it; game_chess is the sample).
+// The seats take turns adding 1 to 3 to a shared total; the seat that brings it to data().Target wins.
+module tally;
+
+session model Table {
+    list<int> scores = new list<int>();
+    int turn = 0;
+    int total = 0;
+    int winner = -1;
+
+    void initialSetup(int seats) {
+        for i in 0..seats { scores.add(0); }
+    }
+
+    const int getTurn() { return turn; }
+    const int getWinner() { return winner; }
+    const int getTotal() { return total; }
+    const int seatCount() { return scores.size(); }
+    const int scoreOf(int seat) { return scores[seat]; }
+
+    bool add(int seat, int amount) {
+        if (winner >= 0 || seat != turn || amount < 1 || amount > 3) { return false; }
+        total = total + amount;
+        scores[seat] = scores[seat] + amount;
+        if (total >= data().Target) {
+            winner = seat;
+        } else {
+            turn = (turn + 1) % scores.size();
+        }
+        return true;
+    }
+}
+
+session command Add {
+    int amount = 1;
+    bool execute(Table table, int seat, long timestamp, long sequence) {
+        return table.add(seat, amount);
+    }
+}
+
+player model TallyPlayer {
+    int played = 0;
+    int wins = 0;
+    int points = 0;
+
+    void initialSetup() { }
+
+    const int getPoints() { return points; }
+
+    void sessionJoined(Table table, int seat) {
+        played = played + 1;
+    }
+
+    // after every action of a session: the winner gets the points; false ends the session for this player
+    bool sessionChanged(Table table, int seat) {
+        if (table.getWinner() < 0) { return true; }
+        if (table.getWinner() == seat) {
+            wins = wins + 1;
+            points = points + data().PointsForWin;
+        }
+        return false;
+    }
+}

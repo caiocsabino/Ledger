@@ -26,6 +26,13 @@ public abstract class LedgerModel {
         this.modelId = modelId; this.timestamp = timestamp; this.total = total;
     }
 
+    /** Reads the ledger header of a model JSON (throws JsonError). */
+    protected final void restoreLedgerFrom(java.util.Map<String, Object> d) {
+        long id = Lrl.toUint32(Lrl.req(d, "m_modelID")), ts = Lrl.toLong(Lrl.req(d, "m_timestamp")), n = Lrl.toLong(Lrl.req(d, "m_totalCommandsExecuted"));
+        if (ts < 0 || n < 0) throw new JsonError("bad ledger header");
+        restoreLedger(id, ts, n);
+    }
+
     protected final String ledgerJsonPrefix() {
         return "{\"m_modelID\":" + modelId + ",\"m_timestamp\":" + timestamp + ",\"m_totalCommandsExecuted\":" + total;
     }

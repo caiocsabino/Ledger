@@ -1,7 +1,7 @@
 """HTTP API (JSON in, JSON out).
 
     GET    /health
-    GET    /versions                                  logic versions, data versions, available binaries
+    GET    /versions                                  logic versions, data versions, the workers' runtime and pairs
     GET    /data/<data version>                       the data JSON (clients simulate with it)
     POST   /players                                   new player -> playerId, token, sessionId, state, data; {"device"}
     GET    /auth/providers                            the sign-in providers this server has enabled
@@ -16,15 +16,16 @@
     GET    /players/<id>/sessions                     the player's signed-in devices
     DELETE /players/<id>/sessions/<session id>        sign a device out ("current": this one, "others": all but this one)
     POST   /players/<id>/sync                         {"commands": [...], "state": "<player model json>"}
-    POST   /players/<id>/matchmaking                  join the queue (the first one in plays white); {"requestId"}
+    POST   /players/<id>/matchmaking                  join the queue for a multiplayer session (as many players as the
+                                                      game's referee has seats, seated in queue order); {"requestId"}
                                                       makes a resend after a lost reply harmless
     DELETE /players/<id>/matchmaking                  leave the queue
-    GET    /players/<id>/inbox?wait=20&after=<cursor> match and move messages (waits up to `wait` seconds); every device
-                                                      reads every message, from where this session last read (or `after`)
-    GET    /players/<id>/matches                      the player's matches (to catch up after lost messages)
-    GET    /players/<id>/matches/<match id>?from=N    a match and its moves from ply N
-    POST   /players/<id>/matches/<match id>/moves     {"ply", "whiteTurn", "moverIndex", "targetIndex", "promotionType"}
-                                                      checked with the server's copy of the match, then sent to the opponent
+    GET    /players/<id>/inbox?wait=20&after=<cursor> session and action messages (waits up to `wait` seconds); every
+                                                      device reads every message, from where it last read (or `after`)
+    GET    /players/<id>/multiplayer                  the player's sessions (to catch up after lost messages)
+    GET    /players/<id>/multiplayer/<id>?from=N      a session and its actions from index N
+    POST   /players/<id>/multiplayer/<id>/actions     {"action": a session command with its header}: checked with the
+                                                      server's copy of the session and the referee, then sent to everyone
   with "Authorization: Bearer <admin token>" (LEDGER_ADMIN_TOKEN; without it these routes do not exist):
     GET    /admin/players/<id>                        stored player, flag, command storage sizes, sessions, identities, audit
     POST   /admin/players/<id>/replay                 rebuild the player from its creation, compare with the stored state
@@ -64,9 +65,9 @@ ROUTES = [
     ("POST", r"/players/(\d+)/matchmaking", "matchmaking", True),
     ("DELETE", r"/players/(\d+)/matchmaking", "cancel_matchmaking", True),
     ("GET", r"/players/(\d+)/inbox", "inbox", True),
-    ("GET", r"/players/(\d+)/matches", "matches", True),
-    ("GET", r"/players/(\d+)/matches/(\d+)", "match", True),
-    ("POST", r"/players/(\d+)/matches/(\d+)/moves", "move", True),
+    ("GET", r"/players/(\d+)/multiplayer", "multiplayer_sessions", True),
+    ("GET", r"/players/(\d+)/multiplayer/(\d+)", "multiplayer_session", True),
+    ("POST", r"/players/(\d+)/multiplayer/(\d+)/actions", "action", True),
     ("GET", r"/admin/players/(\d+)", "admin_player", "admin"),
     ("POST", r"/admin/players/(\d+)/replay", "replay", "admin"),
     ("POST", r"/admin/players/(\d+)/recover", "recover", "admin"),
@@ -76,6 +77,12 @@ ROUTES = [
 ]
 
 INBOX_CURSOR = re.compile(r"\d{1,20}-\d{1,20}")
+
+
+class _Server(ThreadingHTTPServer):
+    # connections waiting to be accepted: the default (5) drops bursts of clients (a proxy in front, such as
+    # Docker's, then closes them without a reply)
+    request_queue_size = 256
 
 
 def make_server(service, host, port, admin_token=None, log=print):
@@ -213,17 +220,17 @@ def make_server(service, host, port, admin_token=None, log=print):
                 raise ServiceError(400, {"error": "wait is seconds, after a cursor from an earlier reply"})
             return service.inbox(player_id, self.session_id, min(int(wait), 30), after)
 
-        def route_matches(self, player_id, body, query):
-            return service.matches(player_id)
+        def route_multiplayer_sessions(self, player_id, body, query):
+            return service.multiplayer_sessions(player_id)
 
-        def route_match(self, player_id, match_id, body, query):
-            from_ply = (query.get("from") or ["0"])[0]
-            if not from_ply.isdigit():
-                raise ServiceError(400, {"error": "from must be a ply number"})
-            return service.match(player_id, match_id, int(from_ply))
+        def route_multiplayer_session(self, player_id, mp_session_id, body, query):
+            from_index = (query.get("from") or ["0"])[0]
+            if not from_index.isdigit():
+                raise ServiceError(400, {"error": "from must be an action index"})
+            return service.multiplayer_session(player_id, mp_session_id, int(from_index))
 
-        def route_move(self, player_id, match_id, body, query):
-            return service.send_move(player_id, match_id, body)
+        def route_action(self, player_id, mp_session_id, body, query):
+            return service.post_action(player_id, mp_session_id, body)
 
         def route_admin_player(self, player_id, body, query):
             return service.admin_player(player_id)
@@ -246,6 +253,6 @@ def make_server(service, host, port, admin_token=None, log=print):
                 raise ServiceError(400, {"error": "expected ?subject="})
             return service.find_player(provider, subject)
 
-    server = ThreadingHTTPServer((host, port), Handler)
+    server = _Server((host, port), Handler)
     server.daemon_threads = True
     return server

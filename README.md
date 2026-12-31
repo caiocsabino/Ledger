@@ -14,26 +14,22 @@ server and replayed there to reproduce the exact same state on any machine.
 ## Layout
 
 ```
-cpp/                    C++ framework
-  include/ledger/         LedgerModel, LedgerCommand, LedgerManager, LedgerNotification(Listener),
-                          LedgerJson (cpp2json glue), DeterministicFixed / DeterministicExpression / DeterministicRandom,
-                          MiniHttp (small HTTP server/client used by the samples),
-                          LedgerPlayerModel (player state with its logic/data versions), LedgerCommandRegistry
-  src/                    their implementation, plus the game binary the server builds for each version:
-                          main.cpp, SelectDataAndVersionCommand.h (common to all games), LineSocket (unix socket)
-  lrl/                    runtime for C++ code generated from LRL (lrl_runtime.h, lrl_sync.h: server session, server, client)
-java/src/               Java port of the ledger (ledger/) and sync/server/HTTP layer (sync/)
-python/                 Python port of the ledger, sync/server and HTTP layer
-generator/              LRL (Ledger Rules Language) -> C++ / Java / Python code generator; see generator/README.md
+ledger/                 the ledger framework, in three languages that behave the same byte for byte
+  cpp/include/ledger/     LedgerModel, LedgerCommand, LedgerManager, notifications, LedgerJson (cpp2json glue),
+                          DeterministicFixed / Expression / Random, LedgerPlayerModel (versions + multiplayer sessions),
+                          LedgerGame (what a generated game implements, the built-in commands SelectDataAndVersion,
+                          JoinSession, ApplySessionAction, the referee), LrlRuntime (helpers of generated code)
+  cpp/src/                their implementation and main.cpp: the C++ worker the server builds per game version
+  java/src/ledger/        the Java port, with Worker.java (the same worker protocol)
+  python/                 the Python port, with worker.py (the same worker protocol)
+generator/              LRL (Ledger Rules Language) -> C++ / Java / Python; see generator/README.md
+build_models.sh         ./build_models.sh --pathToGameLogic <game> --cpp|--java|--python|--all
+game_chess/             a sample game in LRL: logic/<version>/, data/<id>/, server/<version>/ (its referee), and
+                        generated/<language>/ (what build_models.sh writes)
+server/                 Python game server (SQLite + Redis, Docker) for any LRL game: builds a worker per logic x data
+                        version (in C++, Java or Python), verifies syncs, matchmaking and multiplayer sessions;
+                        see server/README.md. Its tests also run it on tests/game_tally (a 3-player game)
 externals/cpp2json      JSON serialisation for the C++ framework (git submodule)
-chess/                  the live chess game: logic/<version>/ (player.h, chess.h) and data/<id>/ (chessData.h)
-server/                 Python game server (SQLite + Redis, Docker): builds one binary per logic x data version,
-                        verifies client syncs, matchmaking and move relay; see server/README.md
-sample/
-  sandbox/                hand-written C++ game model + commands, sync server and console client, stress/exploit tests,
-                          compile-time access tests, fixed-point and random-number determinism tests (FINDINGS.md)
-  chess/                  chess.lrl: one rules file generated into C++, Java and Python, with servers, clients and a
-                          cross-language conformance suite
 ```
 
 ## Getting started
@@ -41,17 +37,21 @@ sample/
 ```
 git clone --recurse-submodules <repo>        # or, in an existing clone: git submodule update --init
 
-cd sample/sandbox && make test                # C++ framework: stress, exploit, compile-fail, golden-state,
-                                              # det::Fixed and det::Random checks against independent Python references
-make demo                                     # server + clients over HTTP, including a tampered client
-
-cd sample/chess && scripts/test_all.sh        # LRL: generate, build and test C++/Java/Python, conformance, 3x3 client/server matrix
-
-docker compose up --build                     # the game server for chess/ with Redis, on port 8080
+./build_models.sh --pathToGameLogic game_chess --all       # the game's LRL rules -> C++, Java and Python
+docker compose up --build                                  # the game server for game_chess with Redis, on port 8080
+server/tests/run_tests.sh                                  # all tests (Docker)
 ```
 
-Requirements: a C++17 compiler (clang++ or g++), python3 >= 3.9, and for the Java parts a JDK 17. The server needs Docker,
-or python3 with `redis` and a Redis server.
+Requirements: a C++17 compiler (clang++ or g++), python3 >= 3.9, and for the Java parts a JDK 17+. The server needs
+Docker, or python3 with `redis` and a Redis server.
+
+## A game
+
+A game is only rules in LRL (`generator/README.md`): a `player model` (the state a player syncs), its commands, a
+`data` declaration per data version, and for multiplayer a `session model` (the state the players of a session
+share), its `session command`s and the server's `referee` (seats, who may act, the result). `build_models.sh`
+translates it into every language; the game client embeds one, the server another, and both give the same states.
+The server (`server/`) is the same for every game: it never has game code.
 
 ## Writing a C++ game directly on the framework
 
@@ -90,5 +90,4 @@ private:
 // command->ToJson() is what gets logged/sent; ledger::LoadStrict(json, cmd) reads it back on the server.
 ```
 
-`sample/sandbox` is the complete version of this (registry of commands, batching, server-side replay and
-verification). To write the rules once for several languages, use LRL instead (`generator/README.md`, `sample/chess`).
+To write the rules once for several languages (and for the server), use LRL instead (`generator/README.md`, `game_chess/`).

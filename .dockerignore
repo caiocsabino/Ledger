@@ -4,10 +4,7 @@
 **/*.pyc
 build
 **/build
-java
-python
 generator
-sample
 externals/cpp2json/rapidjson
 externals/cpp2json/tests
 server/tests

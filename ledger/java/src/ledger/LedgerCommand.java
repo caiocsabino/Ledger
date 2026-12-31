@@ -18,9 +18,16 @@ public abstract class LedgerCommand {
         this.modelId = modelId; this.timestamp = timestamp; this.sequence = sequence;
     }
 
+    /** Reads the header of a command JSON (throws JsonError). */
+    protected final void restoreHeader(java.util.Map<String, Object> d) {
+        long id = Lrl.toUint32(Lrl.req(d, "m_modelID")), ts = Lrl.toLong(Lrl.req(d, "m_timestamp")), seq = Lrl.toLong(Lrl.req(d, "m_sequenceNumber"));
+        if (ts < 0 || seq < -1) throw new JsonError("bad command header");
+        setHeader(id, ts, seq);
+    }
+
     protected final String headerJson() {
         return "{\"m_modelID\":" + modelId + ",\"m_timestamp\":" + timestamp + ",\"m_sequenceNumber\":" + sequence
-            + ",\"m_commandID\":\"" + commandId + "\"";
+            + ",\"m_commandID\":" + Lrl.jsonStr(commandId);
     }
 
     /** Package-private: only the manager runs commands. */

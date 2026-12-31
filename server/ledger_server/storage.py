@@ -1,6 +1,6 @@
 """Player storage on SQLite. Swap this class for a PostgreSQL one with the same methods when needed.
 
-The player state is kept as the exact text the game binary produced, so it can be compared byte for byte.
+The player state is kept as the exact text the game worker produced, so it can be compared byte for byte.
 Commands are kept forever (a player can be replayed from its creation), compressed: one zlib blob per accepted sync.
 A player has one session (bearer token) per device and may have identities (Apple, Google, email) to sign in with."""
 
@@ -49,20 +49,35 @@ CREATE TABLE IF NOT EXISTS syncs (
     session_id   INTEGER                      -- the device that sent it
 );
 CREATE INDEX IF NOT EXISTS syncs_player ON syncs (player_id, id);
--- the server's own copy of every match: moves are checked with it before the opponent receives them
-CREATE TABLE IF NOT EXISTS matches (
-    id            INTEGER PRIMARY KEY AUTOINCREMENT,
-    white_id      INTEGER NOT NULL,
-    black_id      INTEGER NOT NULL,
-    logic_version TEXT NOT NULL,              -- both players are on these versions (matchmaking pairs only those)
-    data_version  TEXT NOT NULL,
-    state         TEXT NOT NULL DEFAULT '',   -- the match model JSON, '' before the first move
-    plies         INTEGER NOT NULL DEFAULT 0, -- moves accepted so far
-    last_move_ts  INTEGER NOT NULL DEFAULT 0,
-    result        TEXT NOT NULL DEFAULT 'ongoing',  -- ongoing | white | black | draw
-    white_joined  INTEGER NOT NULL DEFAULT 0, -- the player synced its PlayerInitiateMatchCommand
-    black_joined  INTEGER NOT NULL DEFAULT 0,
-    created_at    REAL NOT NULL
+-- multiplayer sessions (a chess match, ...): the server's own copy of the shared session model. Every action is
+-- checked with it (and the game's referee) before the other players receive it
+CREATE TABLE IF NOT EXISTS mp_sessions (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    logic_version  TEXT NOT NULL,             -- every player is on these versions (matchmaking groups only those)
+    data_version   TEXT NOT NULL,
+    seats          INTEGER NOT NULL,
+    state          TEXT NOT NULL DEFAULT '',  -- the session model JSON, '' before the first action
+    actions        INTEGER NOT NULL DEFAULT 0, -- actions accepted so far
+    last_action_ts INTEGER NOT NULL DEFAULT 0,
+    result         TEXT NOT NULL DEFAULT 'ongoing',  -- the referee's result: ongoing, then how it ended
+    created_at     REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS mp_players (
+    session_id INTEGER NOT NULL,
+    seat       INTEGER NOT NULL,              -- 0 .. seats - 1, the matchmaking order
+    player_id  INTEGER NOT NULL,
+    joined     INTEGER NOT NULL DEFAULT 0,    -- the player synced its JoinSession command
+    PRIMARY KEY (session_id, seat)
+);
+CREATE INDEX IF NOT EXISTS mp_players_player ON mp_players (player_id, session_id);
+CREATE TABLE IF NOT EXISTS mp_actions (
+    session_id INTEGER NOT NULL,
+    idx        INTEGER NOT NULL,              -- 0 = the first action (the action's m_sequenceNumber)
+    seat       INTEGER NOT NULL,
+    player_id  INTEGER NOT NULL,
+    action     TEXT NOT NULL,                 -- the session command JSON, as the worker serialized it
+    created_at REAL NOT NULL,
+    PRIMARY KEY (session_id, idx)
 );
 -- one per signed-in device: the token is only stored as its SHA-256
 CREATE TABLE IF NOT EXISTS sessions (
@@ -95,18 +110,9 @@ CREATE TABLE IF NOT EXISTS admin_actions (
     created_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS admin_actions_player ON admin_actions (player_id, id);
-CREATE TABLE IF NOT EXISTS match_moves (
-    match_id   INTEGER NOT NULL,
-    ply        INTEGER NOT NULL,              -- 0 = white's first move
-    player_id  INTEGER NOT NULL,
-    move       TEXT NOT NULL,                 -- {"whiteTurn", "moverIndex", "targetIndex", "promotionType"}
-    created_at REAL NOT NULL,
-    PRIMARY KEY (match_id, ply)
-);
 """
 
-MATCH_COLUMNS = ("id", "white_id", "black_id", "logic_version", "data_version", "state", "plies", "last_move_ts", "result",
-                 "white_joined", "black_joined")
+MP_SESSION_COLUMNS = ("id", "logic_version", "data_version", "seats", "state", "actions", "last_action_ts", "result")
 
 SESSION_TOUCH_S = 60  # last_seen_at is written at most this often per session
 
@@ -255,8 +261,8 @@ class Storage:
 
     # ---- syncs ----
 
-    def commit_sync(self, player_id, expected_seq, logic, data, state, commands, joined_matches=(), session_id=None):
-        """Stores the verified state and its commands, and marks the matches the player started.
+    def commit_sync(self, player_id, expected_seq, logic, data, state, commands, joined_sessions=(), session_id=None):
+        """Stores the verified state and its commands, and marks the multiplayer sessions the player joined.
         False if another sync changed the player first."""
         now = time.time()
         raw_bytes, blob = pack(commands)
@@ -272,9 +278,8 @@ class Storage:
                                  " VALUES (?, ?, 'accepted', ?, ?, ?)", (player_id, now, expected_seq, len(commands), session_id)).lastrowid
             db.execute("INSERT INTO command_batches (player_id, first_seq, count, sync_id, raw_bytes, commands) VALUES (?, ?, ?, ?, ?, ?)",
                        (player_id, expected_seq, len(commands), sync_id, raw_bytes, blob))
-            for match_id in joined_matches:
-                db.execute("UPDATE matches SET white_joined = white_joined OR white_id=?, black_joined = black_joined OR black_id=?"
-                           " WHERE id=?", (player_id, player_id, match_id))
+            for mp_session_id in joined_sessions:
+                db.execute("UPDATE mp_players SET joined=1 WHERE session_id=? AND player_id=?", (mp_session_id, player_id))
             return True
 
     def synced_by(self, player_id, from_seq, to_seq):
@@ -323,46 +328,55 @@ class Storage:
             "SELECT status, COUNT(*) AS n FROM syncs WHERE player_id=? GROUP BY status", (player_id,)).fetchall()
         return {**dict(row), "syncs": {r["status"]: r["n"] for r in syncs}}
 
-    # ---- matches ----
+    # ---- multiplayer sessions ----
 
-    def create_match(self, white_id, black_id, logic, data):
+    def create_mp_session(self, players, logic, data):
+        """A new session; players in seat order."""
         with self._db() as db:
-            return db.execute("INSERT INTO matches (white_id, black_id, logic_version, data_version, created_at) VALUES (?, ?, ?, ?, ?)",
-                              (white_id, black_id, logic, data, time.time())).lastrowid
+            mp_session_id = db.execute("INSERT INTO mp_sessions (logic_version, data_version, seats, created_at) VALUES (?, ?, ?, ?)",
+                                       (logic, data, len(players), time.time())).lastrowid
+            db.executemany("INSERT INTO mp_players (session_id, seat, player_id) VALUES (?, ?, ?)",
+                           [(mp_session_id, seat, player_id) for seat, player_id in enumerate(players)])
+            return mp_session_id
 
-    def get_match(self, match_id):
-        if type(match_id) is not int:
+    def get_mp_session(self, mp_session_id):
+        """The session with "players" (ids in seat order) and "joined" (per seat), or None."""
+        if type(mp_session_id) is not int:
             return None
-        row = self._db().conn.execute(f"SELECT {', '.join(MATCH_COLUMNS)} FROM matches WHERE id=?", (match_id,)).fetchone()
-        return dict(row) if row else None
+        db = self._db().conn
+        row = db.execute(f"SELECT {', '.join(MP_SESSION_COLUMNS)} FROM mp_sessions WHERE id=?", (mp_session_id,)).fetchone()
+        if row is None:
+            return None
+        seats = db.execute("SELECT player_id, joined FROM mp_players WHERE session_id=? ORDER BY seat", (mp_session_id,)).fetchall()
+        return {**dict(row), "players": [r["player_id"] for r in seats], "joined": [bool(r["joined"]) for r in seats]}
 
-    def add_match_move(self, match_id, ply, player_id, move, timestamp, state, result):
-        """Stores an accepted move and the match after it. False if this ply was taken first (a resend or a race)."""
+    def add_mp_action(self, mp_session_id, index, seat, player_id, action, timestamp, state, result):
+        """Stores an accepted action and the session after it. False if this index was taken first (a resend or a race)."""
         with self._db() as db:
-            cur = db.execute("UPDATE matches SET state=?, plies=plies+1, last_move_ts=?, result=?"
-                             " WHERE id=? AND plies=? AND result='ongoing'", (state, timestamp, result, match_id, ply))
+            cur = db.execute("UPDATE mp_sessions SET state=?, actions=actions+1, last_action_ts=?, result=?"
+                             " WHERE id=? AND actions=? AND result='ongoing'", (state, timestamp, result, mp_session_id, index))
             if cur.rowcount != 1:
                 db.rollback()
                 return False
-            db.execute("INSERT INTO match_moves (match_id, ply, player_id, move, created_at) VALUES (?, ?, ?, ?, ?)",
-                       (match_id, ply, player_id, json.dumps(move), time.time()))
+            db.execute("INSERT INTO mp_actions (session_id, idx, seat, player_id, action, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                       (mp_session_id, index, seat, player_id, action, time.time()))
             return True
 
-    def player_matches(self, player_id):
-        rows = self._db().conn.execute(f"SELECT {', '.join(MATCH_COLUMNS)} FROM matches WHERE white_id=? OR black_id=? ORDER BY id",
-                                       (player_id, player_id)).fetchall()
-        return [dict(r) for r in rows]
+    def player_mp_sessions(self, player_id):
+        rows = self._db().conn.execute("SELECT DISTINCT session_id FROM mp_players WHERE player_id=? ORDER BY session_id",
+                                       (player_id,)).fetchall()
+        return [self.get_mp_session(r["session_id"]) for r in rows]
 
-    def match_moves(self, match_id, from_ply=0):
-        rows = self._db().conn.execute("SELECT ply, move FROM match_moves WHERE match_id=? AND ply>=? ORDER BY ply",
-                                       (match_id, from_ply)).fetchall()
-        return [{"ply": r["ply"], **json.loads(r["move"])} for r in rows]
+    def mp_actions(self, mp_session_id, from_index=0):
+        rows = self._db().conn.execute("SELECT idx, seat, action FROM mp_actions WHERE session_id=? AND idx>=? ORDER BY idx",
+                                       (mp_session_id, from_index)).fetchall()
+        return [{"index": r["idx"], "seat": r["seat"], "action": json.loads(r["action"])} for r in rows]
 
-    def get_match_move(self, match_id, ply):
-        if type(ply) is not int:
+    def get_mp_action(self, mp_session_id, index):
+        if type(index) is not int:
             return None
-        row = self._db().conn.execute("SELECT move FROM match_moves WHERE match_id=? AND ply=?", (match_id, ply)).fetchone()
-        return json.loads(row["move"]) if row else None
+        row = self._db().conn.execute("SELECT seat, action FROM mp_actions WHERE session_id=? AND idx=?", (mp_session_id, index)).fetchone()
+        return {"seat": row["seat"], "action": json.loads(row["action"])} if row else None
 
 
 class _Transaction:

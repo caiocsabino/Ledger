@@ -17,6 +17,8 @@ services:
     build:
       context: .
       dockerfile: server/Dockerfile
+      args:
+        INSTALL_JAVA: ${LEDGER_INSTALL_JAVA:-0}   # 1: a JDK in the image, for LEDGER_RUNTIME=java
     depends_on:
       redis:
         condition: service_healthy
@@ -28,7 +30,9 @@ services:
       LEDGER_NEW_PLAYER_DATA: ${LEDGER_NEW_PLAYER_DATA:-}
       # logic version for new players (default: the latest)
       LEDGER_NEW_PLAYER_LOGIC: ${LEDGER_NEW_PLAYER_LOGIC:-}
-      LEDGER_WORKERS_PER_BINARY: ${LEDGER_WORKERS_PER_BINARY:-2}
+      # the language of the game workers: cpp, python or java (java needs LEDGER_INSTALL_JAVA=1)
+      LEDGER_RUNTIME: ${LEDGER_RUNTIME:-cpp}
+      LEDGER_WORKERS_PER_VERSION: ${LEDGER_WORKERS_PER_VERSION:-2}
       LEDGER_MAX_CLOCK_SKEW: ${LEDGER_MAX_CLOCK_SKEW:-300}
       # bearer token for the /admin routes (replay); empty: the admin routes are off
       LEDGER_ADMIN_TOKEN: ${LEDGER_ADMIN_TOKEN:-}
@@ -43,8 +47,9 @@ services:
       # 1: anyone can sign in as anyone ("dev" provider, email codes in the reply). Tests only
       LEDGER_DEV_IDENTITIES: ${LEDGER_DEV_IDENTITIES:-}
     volumes:
-      - server-data:/data          # SQLite database and the compiled binaries
-      - ./chess:/app/chess:ro      # logic and data versions: add a folder and restart the server
+      - server-data:/data          # SQLite database and the built workers
+      # the game the server runs (only its generated code is used): add versions and restart the server
+      - ${LEDGER_GAME_PATH:-./game_chess}:/app/game:ro
     restart: unless-stopped
 
 volumes:

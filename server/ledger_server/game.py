@@ -1,82 +1,70 @@
-"""What the server knows about the chess commands: the referee's move command, and the checks for player commands
-that carry facts from outside the player (a match the server created, a move the opponent posted).
+"""The checks for the player commands that carry facts from outside the player: the multiplayer sessions the server
+created (JoinSession) and the actions it accepted in them (ApplySessionAction). Nothing here knows the game: these two
+commands are the framework's, every game has them (ledger/*/LedgerGame, ledger.py, Game.java).
 
-The binaries replay a player's commands, but a replay only proves they are consistent with each other. These checks
-prove the outside facts are real. Each one gets only the commands that executed: a command that failed changed nothing.
+The workers replay a player's commands, but a replay only proves they are consistent with each other and with the
+game's rules. These checks prove the outside facts are real: a player cannot make up a session, sit in another seat,
+join a session twice, or apply an action somebody else never made (or change it). The game's own rules for what an
+action may do are the referee's (<game>/server), checked when the action is posted. Each check gets only the commands
+that executed: a command that failed changed nothing.
 
 A check returns None when the command is fine, or (status, reason):
-    "move_not_posted"   the player's own move is not on the server yet: not cheating, post it and sync again
-    "desync"            the command contradicts the server's records: the player is flagged
+    "action_not_posted"  the player's own action is not on the server yet: not cheating, post it and sync again
+    "desync"             the command contradicts the server's records: the player is flagged
 """
 
-MOVE_FIELDS = {"whiteTurn": bool, "moverIndex": int, "targetIndex": int, "promotionType": int}
-
-
-def parse_move(body):
-    """The move fields of a posted move, or None if they are missing or have the wrong type."""
-    if not isinstance(body, dict) or any(type(body.get(k)) is not t for k, t in MOVE_FIELDS.items()):
-        return None
-    return {k: body[k] for k in MOVE_FIELDS}
-
-
-def referee_command(match_id, sequence, timestamp, move):
-    """The ChessMoveCommand the server applies to its own copy of the match."""
-    return {"m_modelID": match_id, "m_timestamp": timestamp, "m_sequenceNumber": sequence, "m_commandID": "ChessMoveCommand",
-            "m_whiteTurn": move["whiteTurn"], "m_moverIndex": move["moverIndex"], "m_targetIndex": move["targetIndex"],
-            "m_promotionType": move["promotionType"]}
+JOIN_SESSION = "JoinSession"
+APPLY_SESSION_ACTION = "ApplySessionAction"
 
 
 class CommandChecks:
-    """Checks one sync's executed commands, in order. `joined` collects the matches the player starts in this sync."""
+    """Checks one sync's executed commands, in order. `joined` collects the sessions the player joins in this sync."""
 
     def __init__(self, storage, player_id):
         self.storage, self.player_id = storage, player_id
-        self.matches, self.moves, self.joined = {}, {}, []
+        self.sessions, self.actions, self.joined = {}, {}, []
 
-    def _match(self, match_id):
-        if match_id not in self.matches:
-            self.matches[match_id] = self.storage.get_match(match_id)
-        return self.matches[match_id]
+    def _session(self, session_id):
+        if session_id not in self.sessions:
+            self.sessions[session_id] = self.storage.get_mp_session(session_id) if type(session_id) is int else None
+        return self.sessions[session_id]
 
     def check(self, command):
         check = CHECKS.get(command.get("m_commandID"))
         return check(self, command) if check else None
 
-    def initiate_match(self, c):
-        match = self._match(c.get("m_matchUID"))
-        me = self.player_id
-        if match is None or me not in (match["white_id"], match["black_id"]):
-            return "desync", f"match {c.get('m_matchUID')} does not exist for this player"
-        enemy = match["black_id"] if me == match["white_id"] else match["white_id"]
-        if c.get("m_enemyUID") != enemy or c.get("m_whiteStarterUID") != match["white_id"]:
-            return "desync", f"match {match['id']} has other players or colors"
-        # a match is started once: starting it again would replay its moves and give its points again
-        joined_column = "white_joined" if me == match["white_id"] else "black_joined"
-        if match[joined_column] or match["id"] in self.joined:
-            return "desync", f"match {match['id']} was already started"
-        self.joined.append(match["id"])
+    def join_session(self, c):
+        session = self._session(c.get("m_sessionID"))
+        if session is None or self.player_id not in session["players"]:
+            return "desync", f"session {c.get('m_sessionID')} does not exist for this player"
+        if c.get("m_players") != session["players"]:
+            return "desync", f"session {session['id']} has other players"
+        # a session is joined once: joining it again would replay its actions (and whatever they give) again
+        if session["joined"][session["players"].index(self.player_id)] or session["id"] in self.joined:
+            return "desync", f"session {session['id']} was already joined"
+        self.joined.append(session["id"])
         return None
 
-    def apply_move(self, c):
-        match = self._match(c.get("m_matchUID"))
-        if match is None:
-            return "desync", f"match {c.get('m_matchUID')} does not exist"
-        ply = c.get("m_ply")
-        key = (match["id"], ply)
-        if key not in self.moves:
-            self.moves[key] = self.storage.get_match_move(match["id"], ply)
-        posted = self.moves[key]
+    def apply_session_action(self, c):
+        session = self._session(c.get("m_sessionID"))
+        if session is None or self.player_id not in session["players"]:
+            return "desync", f"session {c.get('m_sessionID')} does not exist for this player"
+        action = c.get("m_action")
+        index = action.get("m_sequenceNumber") if isinstance(action, dict) else None
+        key = (session["id"], index)
+        if key not in self.actions:
+            self.actions[key] = self.storage.get_mp_action(session["id"], index)
+        posted = self.actions[key]
         if posted is None:
-            white_ply = ply % 2 == 0
-            if white_ply == (self.player_id == match["white_id"]):
-                return "move_not_posted", f"move {ply} of match {match['id']} was not posted"
-            return "desync", f"move {ply} of match {match['id']} was never made by the opponent"
-        if any(c.get("m_" + k) != posted[k] for k in MOVE_FIELDS):
-            return "desync", f"move {ply} of match {match['id']} differs from the one on the server"
+            if c.get("m_seat") == session["players"].index(self.player_id):
+                return "action_not_posted", f"action {index} of session {session['id']} was not posted"
+            return "desync", f"action {index} of session {session['id']} was never made by seat {c.get('m_seat')}"
+        if posted["seat"] != c.get("m_seat") or posted["action"] != action:
+            return "desync", f"action {index} of session {session['id']} differs from the one on the server"
         return None
 
 
 CHECKS = {
-    "PlayerInitiateMatchCommand": CommandChecks.initiate_match,
-    "ApplyMoveToMatchCommand": CommandChecks.apply_move,
+    JOIN_SESSION: CommandChecks.join_session,
+    APPLY_SESSION_ACTION: CommandChecks.apply_session_action,
 }

@@ -1,18 +1,27 @@
-"""Builds one game binary per (game logic version, data version) pair and the data JSONs, at server launch.
+"""Builds one game worker per (game logic version, data version) pair, and the data JSONs, at server launch.
 
-    <game>/logic/<version>/   player.h, chess.h, ...   (included as logic/...)
-    <game>/data/<id>/         one header with the data class (included as data/<DataClass>.h)
+The game's rules are LRL (<game>/logic, data, server), translated by build_models.sh into every language:
 
-Binaries are only rebuilt when one of their inputs changed."""
+    <game>/generated/<runtime>/logic/<version>/    the rules
+    <game>/generated/<runtime>/data/<id>/          the data
+    <game>/generated/<runtime>/server/<version>/   the referee (the server's rules for multiplayer sessions)
+
+runtime "cpp" compiles a binary per pair with ledger/cpp, "java" compiles the classes per pair with ledger/java,
+"python" runs ledger/python/worker.py on the generated modules. Every worker speaks the same protocol (see
+ledger/cpp/src/main.cpp), so the server does not care which one runs. Nothing here knows the game.
+Workers are only rebuilt when one of their inputs changed."""
 
 import concurrent.futures
 import hashlib
+import json
 import os
 import shutil
 import subprocess
+import sys
 from dataclasses import dataclass, field
 
-FRAMEWORK_SOURCES = ["LedgerManager.cpp", "LedgerModel.cpp", "LedgerJson.cpp", "LineSocket.cpp"]
+RUNTIMES = ("cpp", "java", "python")
+CPP_FRAMEWORK_SOURCES = ["LedgerManager.cpp", "LedgerModel.cpp", "LedgerJson.cpp", "LineSocket.cpp"]
 
 
 def version_key(name):
@@ -23,18 +32,25 @@ def version_key(name):
 
 @dataclass
 class Catalog:
+    runtime: str
     logic_versions: list          # oldest first
     data_versions: list           # oldest first
-    binaries: dict                # (logic, data) -> path
+    workers: dict                 # (logic, data) -> worker command line (without --socket)
+    info: dict                    # (logic, data) -> {"sessions": bool, "seats": n}
     data_dir: str                 # <data id>.json files
-    errors: dict = field(default_factory=dict)  # (logic, data) -> compiler output
+    errors: dict = field(default_factory=dict)  # (logic, data) -> build output
 
     @property
     def latest_logic(self):
         return self.logic_versions[-1]
 
     def has(self, logic, data):
-        return (logic, data) in self.binaries
+        return (logic, data) in self.workers
+
+    def seats(self, logic, data):
+        """How many players a multiplayer session of this pair has (0: the game has no sessions)."""
+        info = self.info.get((logic, data)) or {}
+        return info.get("seats", 0) if info.get("sessions") else 0
 
     def data_json(self, data):
         with open(os.path.join(self.data_dir, data + ".json"), encoding="utf-8") as f:
@@ -42,7 +58,16 @@ class Catalog:
 
 
 def _list_dirs(path):
+    if not os.path.isdir(path):
+        return []
     return sorted((d for d in os.listdir(path) if os.path.isdir(os.path.join(path, d))), key=version_key)
+
+
+def _files(directory, extensions):
+    out = []
+    for root, _, names in os.walk(directory):
+        out += [os.path.join(root, n) for n in names if n.endswith(extensions)]
+    return sorted(out)
 
 
 def _hash_files(paths, extra=""):
@@ -54,98 +79,9 @@ def _hash_files(paths, extra=""):
     return digest.hexdigest()
 
 
-def _headers(directory):
-    return [os.path.join(directory, f) for f in sorted(os.listdir(directory)) if f.endswith((".h", ".hpp"))]
-
-
-def _data_header(data_dir):
-    headers = _headers(data_dir)
-    if len(headers) != 1:
-        raise RuntimeError(f"{data_dir} must contain exactly one header, found {len(headers)}")
-    return headers[0]
-
-
-def build(repo_root, game_dir, build_dir, cxx="c++", flags=("-std=c++17", "-O2"), jobs=None, log=print):
-    cpp = os.path.join(repo_root, "cpp")
-    includes = [os.path.join(cpp, "include"), os.path.join(cpp, "src"), os.path.join(repo_root, "externals", "cpp2json")]
-    cpp2json_header = os.path.join(repo_root, "externals", "cpp2json", "cpp2json.h")
-    if not os.path.exists(cpp2json_header):
-        raise RuntimeError("externals/cpp2json/cpp2json.h is missing: run git submodule update --init")
-    framework_inputs = _headers(os.path.join(cpp, "include", "ledger")) + _headers(os.path.join(cpp, "src")) + \
-        [os.path.join(cpp, "src", "main.cpp"), cpp2json_header] + [os.path.join(cpp, "src", s) for s in FRAMEWORK_SOURCES]
-
-    logic_versions = _list_dirs(os.path.join(game_dir, "logic"))
-    data_versions = _list_dirs(os.path.join(game_dir, "data"))
-    if not logic_versions or not data_versions:
-        raise RuntimeError(f"{game_dir} needs at least one logic/<version> and one data/<id> folder")
-
-    game = os.path.basename(os.path.normpath(game_dir))
-    bin_dir, obj_dir, stage_root, data_out = (os.path.join(build_dir, d) for d in ("bin", "obj", "stage", "data"))
-    for d in (bin_dir, obj_dir, stage_root, data_out):
-        os.makedirs(d, exist_ok=True)
-    include_flags = [f"-I{p}" for p in includes]
-
-    def run(cmd):
-        done = subprocess.run(cmd, capture_output=True, text=True)
-        return done.returncode == 0, done.stdout + done.stderr
-
-    # framework objects are the same for every binary: compile them once
-    objects = []
-    for source in FRAMEWORK_SOURCES:
-        obj = os.path.join(obj_dir, source.replace(".cpp", ".o"))
-        stamp = _hash_files(framework_inputs, cxx + " ".join(flags))
-        if not (os.path.exists(obj) and _read(obj + ".hash") == stamp):
-            ok, out = run([cxx, *flags, *include_flags, "-c", os.path.join(cpp, "src", source), "-o", obj])
-            if not ok:
-                raise RuntimeError(f"cannot compile {source}:\n{out}")
-            _write(obj + ".hash", stamp)
-        objects.append(obj)
-
-    def build_one(logic, data):
-        logic_dir = os.path.join(game_dir, "logic", logic)
-        data_header = _data_header(os.path.join(game_dir, "data", data))
-        stage = os.path.join(stage_root, f"{logic}__{data}")
-        shutil.rmtree(stage, ignore_errors=True)
-        shutil.copytree(logic_dir, os.path.join(stage, "logic"))
-        os.makedirs(os.path.join(stage, "data"))
-        # the logic includes the data header by its class name, for example data/ChessData.h
-        data_name = os.path.basename(data_header)
-        shutil.copy(data_header, os.path.join(stage, "data", data_name[0].upper() + data_name[1:]))
-
-        binary = os.path.join(bin_dir, f"{game}_{logic}_{data}")
-        stamp = _hash_files(framework_inputs + _headers(logic_dir) + [data_header], cxx + " ".join(flags) + logic + data)
-        if os.path.exists(binary) and _read(binary + ".hash") == stamp:
-            return logic, data, binary, None
-        cmd = [cxx, *flags, f'-DLOGIC_VERSION="{logic}"', f'-DDATA_VERSION="{data}"', f"-I{stage}", *include_flags,
-               os.path.join(cpp, "src", "main.cpp"), *objects, "-o", binary]
-        ok, out = run(cmd)
-        if not ok:
-            return logic, data, None, out
-        _write(binary + ".hash", stamp)
-        return logic, data, binary, None
-
-    binaries, errors = {}, {}
-    pairs = [(l, d) for l in logic_versions for d in data_versions]
-    with concurrent.futures.ThreadPoolExecutor(jobs or os.cpu_count() or 2) as pool:
-        for logic, data, binary, error in pool.map(lambda p: build_one(*p), pairs):
-            if binary:
-                binaries[(logic, data)] = binary
-            else:
-                errors[(logic, data)] = error
-                log(f"[build] {logic} + {data} does not compile, it will not be available:\n{error}")
-
-    # the data JSON is made from the data header's defaults by any binary built with it
-    for data in data_versions:
-        binary = next((b for (l, d), b in binaries.items() if d == data), None)
-        if binary is None:
-            continue
-        ok, out = run([binary, "--dumpData"])
-        if not ok:
-            raise RuntimeError(f"cannot create the JSON of data {data}: {out}")
-        _write(os.path.join(data_out, data + ".json"), out.strip())
-
-    log(f"[build] {len(binaries)} binaries for logic {logic_versions} x data {data_versions}")
-    return Catalog(logic_versions, data_versions, binaries, data_out, errors)
+def _run(cmd):
+    done = subprocess.run(cmd, capture_output=True, text=True)
+    return done.returncode == 0, done.stdout + done.stderr
 
 
 def _read(path):
@@ -159,3 +95,138 @@ def _read(path):
 def _write(path, text):
     with open(path, "w", encoding="utf-8") as f:
         f.write(text)
+
+
+class _Cpp:
+    """A binary per pair: ledger/cpp/src/main.cpp with the generated headers staged as logic/, data/ and server/."""
+
+    def __init__(self, repo_root, sources, build_dir, cxx, flags):
+        self.cpp = os.path.join(repo_root, "ledger", "cpp")
+        self.sources, self.cxx, self.flags = sources, cxx, list(flags)
+        cpp2json = os.path.join(repo_root, "externals", "cpp2json", "cpp2json.h")
+        if not os.path.exists(cpp2json):
+            raise RuntimeError("externals/cpp2json/cpp2json.h is missing: run git submodule update --init")
+        self.includes = [f"-I{p}" for p in (os.path.join(self.cpp, "include"), os.path.join(self.cpp, "src"), os.path.dirname(cpp2json))]
+        self.framework = _files(os.path.join(self.cpp, "include"), (".h",)) + _files(os.path.join(self.cpp, "src"), (".h", ".cpp")) + [cpp2json]
+        self.bin_dir, self.obj_dir, self.stage_root = (os.path.join(build_dir, d) for d in ("bin", "obj", "stage"))
+        for d in (self.bin_dir, self.obj_dir, self.stage_root):
+            os.makedirs(d, exist_ok=True)
+        # the framework objects are the same for every binary: compile them once
+        self.objects = []
+        stamp = _hash_files(self.framework, cxx + " ".join(flags))
+        for source in CPP_FRAMEWORK_SOURCES:
+            obj = os.path.join(self.obj_dir, source.replace(".cpp", ".o"))
+            if not (os.path.exists(obj) and _read(obj + ".hash") == stamp):
+                ok, out = _run([cxx, *flags, *self.includes, "-c", os.path.join(self.cpp, "src", source), "-o", obj])
+                if not ok:
+                    raise RuntimeError(f"cannot compile {source}:\n{out}")
+                _write(obj + ".hash", stamp)
+            self.objects.append(obj)
+
+    def build(self, game, logic, data, data_dir):
+        dirs = {kind: os.path.join(self.sources, kind, version) for kind, version in (("logic", logic), ("data", data), ("server", logic))}
+        binary = os.path.join(self.bin_dir, f"{game}_{logic}_{data}")
+        inputs = [f for d in dirs.values() for f in _files(d, (".h",))]
+        stamp = _hash_files(self.framework + inputs, self.cxx + " ".join(self.flags) + logic + data)
+        if not (os.path.exists(binary) and _read(binary + ".hash") == stamp):
+            stage = os.path.join(self.stage_root, f"{logic}__{data}")
+            shutil.rmtree(stage, ignore_errors=True)
+            for kind, folder in dirs.items():
+                shutil.copytree(folder, os.path.join(stage, kind)) if os.path.isdir(folder) else os.makedirs(os.path.join(stage, kind))
+            ok, out = _run([self.cxx, *self.flags, f'-DLOGIC_VERSION="{logic}"', f'-DDATA_VERSION="{data}"', f"-I{stage}", *self.includes,
+                            os.path.join(self.cpp, "src", "main.cpp"), *self.objects, "-o", binary])
+            if not ok:
+                return None, out
+            _write(binary + ".hash", stamp)
+        return [binary, "--dataVersion", data, "--dataDir", data_dir], None
+
+
+class _Java:
+    """The classes of a pair: ledger/java/src with the generated Java of the logic, data and server rules."""
+
+    def __init__(self, repo_root, sources, build_dir, javac="javac", java="java"):
+        self.runtime = os.path.join(repo_root, "ledger", "java", "src")
+        self.sources, self.javac, self.java = sources, javac, java
+        self.classes_root = os.path.join(build_dir, "java")
+        os.makedirs(self.classes_root, exist_ok=True)
+
+    def build(self, game, logic, data, data_dir):
+        dirs = [os.path.join(self.sources, "logic", logic), os.path.join(self.sources, "data", data), os.path.join(self.sources, "server", logic)]
+        sources = _files(self.runtime, (".java",)) + [f for d in dirs for f in _files(d, (".java",))]
+        classes = os.path.join(self.classes_root, f"{game}_{logic}_{data}")
+        stamp = _hash_files(sources, self.javac + logic + data)
+        if not (os.path.isdir(classes) and _read(classes + ".hash") == stamp):
+            shutil.rmtree(classes, ignore_errors=True)
+            ok, out = _run([self.javac, "-nowarn", "-encoding", "UTF-8", "-d", classes, *sources])
+            if not ok:
+                return None, out
+            _write(classes + ".hash", stamp)
+        return [self.java, "-XX:+UseSerialGC", "-XX:TieredStopAtLevel=1", "-cp", classes, "ledger.Worker",
+                "--logicVersion", logic, "--dataVersion", data, "--dataDir", data_dir], None
+
+
+class _Python:
+    """ledger/python/worker.py on the generated modules (nothing to compile)."""
+
+    def __init__(self, repo_root, sources, python=None):
+        self.worker = os.path.join(repo_root, "ledger", "python", "worker.py")
+        self.sources, self.python = sources, python or sys.executable
+
+    def build(self, game, logic, data, data_dir):
+        folders = []
+        for kind, version in (("logic", logic), ("data", data), ("server", logic)):
+            folders += [f"--{kind}", os.path.join(self.sources, kind, version)]
+        return [self.python, self.worker, *folders, "--logicVersion", logic, "--dataVersion", data, "--dataDir", data_dir], None
+
+
+def build(repo_root, game_dir, build_dir, runtime="cpp", cxx="c++", flags=("-std=c++17", "-O2"), jobs=None, log=print):
+    if runtime not in RUNTIMES:
+        raise RuntimeError(f"unknown runtime {runtime}: expected one of {RUNTIMES}")
+    sources = os.path.join(game_dir, "generated", runtime)
+    logic_versions = _list_dirs(os.path.join(sources, "logic"))
+    data_versions = _list_dirs(os.path.join(sources, "data"))
+    if not logic_versions or not data_versions:
+        raise RuntimeError(f"{sources} needs at least one logic/<version> and one data/<id> folder: "
+                           f"run ./build_models.sh --pathToGameLogic {game_dir} --{runtime}")
+
+    game = os.path.basename(os.path.normpath(game_dir)).removeprefix("game_")
+    build_dir = os.path.join(build_dir, runtime)
+    data_out = os.path.join(build_dir, "data")
+    os.makedirs(data_out, exist_ok=True)
+    if runtime == "cpp":
+        builder = _Cpp(repo_root, sources, build_dir, cxx, flags)
+    elif runtime == "java":
+        builder = _Java(repo_root, sources, build_dir)
+    else:
+        builder = _Python(repo_root, sources)
+
+    workers, errors = {}, {}
+    pairs = [(l, d) for l in logic_versions for d in data_versions]
+    with concurrent.futures.ThreadPoolExecutor(jobs or os.cpu_count() or 2) as pool:
+        for (logic, data), (command, error) in zip(pairs, pool.map(lambda p: builder.build(game, p[0], p[1], data_out), pairs)):
+            if command:
+                workers[(logic, data)] = command
+            else:
+                errors[(logic, data)] = error
+                log(f"[build] {logic} + {data} does not build, it will not be available:\n{error}")
+
+    def describe(pair):
+        """The worker's --info, and the data JSON made from the data's defaults (--dumpData)."""
+        command = workers[pair]
+        ok, info = _run(command + ["--info"])
+        ok_data, data_json = _run(command + ["--dumpData"])
+        return pair, (json.loads(info) if ok else None), (data_json.strip() if ok_data else None), info if not ok else data_json
+
+    info = {}
+    with concurrent.futures.ThreadPoolExecutor(jobs or os.cpu_count() or 2) as pool:
+        for pair, pair_info, data_json, output in pool.map(describe, list(workers)):
+            if pair_info is None or data_json is None:
+                errors[pair] = output
+                del workers[pair]
+                log(f"[build] the worker of {pair[0]} + {pair[1]} does not start, it will not be available:\n{output}")
+                continue
+            info[pair] = pair_info
+            _write(os.path.join(data_out, pair[1] + ".json"), data_json)
+
+    log(f"[build] {len(workers)} {runtime} workers for logic {logic_versions} x data {data_versions}")
+    return Catalog(runtime, logic_versions, data_versions, workers, info, data_out, errors)

@@ -1,15 +1,20 @@
 """A game client for the tests, talking to the real server over HTTP.
 
-Like a game, it runs every command locally first (with the same binaries, built natively here), caches the
-commands and syncs them later. The network can lose requests and replies (`Api(loss=...)`): the client then
-recovers the way a real one has to, from the server's records:
+Like a game, it runs every command locally first (with the same workers, built here from the game's generated code),
+caches the commands and syncs them later. Multiplayer sessions are the framework's: the client joins a session the
+server made (JoinSession) and applies every action of it, its own and the others', with ApplySessionAction; it posts
+its own actions to the server, which checks them with its copy of the session and the game's referee. The network
+can lose requests and replies (`Api(loss=...)`): the client then recovers the way a real one has to, from the
+server's records:
 
-    sync lost        resend: an `out_of_order` reply says which commands the server already has
-                     (sameDevice false: another device of the player synced first, reload the stored state)
-    move post lost   resend: a `wrong_ply` (or, if that move ended the game, `match_finished`) reply plus the
-                     server's move at that ply says if it was ours
-    matchmaking lost resend with the same requestId: the server queues it once
-    inbox lost       messages are only a wake-up: matches and moves are read from GET .../matches
+    sync lost         resend: an `out_of_order` reply says which commands the server already has
+                      (sameDevice false: another device of the player synced first, reload the stored state)
+    action post lost  resend: a `wrong_index` (or, if that action ended the session, `session_finished`) reply plus
+                      the server's action at that index says if it was ours
+    matchmaking lost  resend with the same requestId: the server queues it once
+    inbox lost        messages are only a wake-up: sessions and actions are read from GET .../multiplayer
+
+The client itself knows no game; the helpers at the end (Chess) are the sample game's moves.
 """
 
 import json
@@ -87,11 +92,14 @@ class Admin:
 
 
 class LocalGame:
-    """The game binaries on this machine (what the game client embeds), used through their sockets."""
+    """The game's workers on this machine (what the game client embeds), used through their sockets.
+    LEDGER_TEST_CLIENT_RUNTIME picks their language (cpp, java, python; default cpp)."""
 
-    def __init__(self, build_dir=None, workers=4):
+    def __init__(self, build_dir=None, workers=4, runtime=None, game_dir=None):
         build_dir = build_dir or os.environ.get("LEDGER_TEST_BUILD_DIR") or os.path.join(REPO, "build", "test-client")
-        self.catalog = build(REPO, os.path.join(REPO, "chess"), build_dir, log=lambda *_: None)
+        runtime = runtime or os.environ.get("LEDGER_TEST_CLIENT_RUNTIME", "cpp")
+        game_dir = game_dir or os.environ.get("LEDGER_TEST_GAME_DIR") or os.path.join(REPO, "game_chess")
+        self.catalog = build(REPO, game_dir, build_dir, runtime=runtime, log=lambda *_: None)
         assert not self.catalog.errors, self.catalog.errors
         self.pool = WorkerPool(self.catalog, workers)
 
@@ -121,10 +129,11 @@ def command(model, command_id, timestamp, **fields):
             "m_commandID": command_id, **fields}
 
 
-def match_of(model, match_id):
-    for entry in model["m_ongoingMatches"]:
-        if entry["key"] == match_id:
-            return entry["value"]
+def session_of(model, session_id):
+    """The player's copy of a session: {"id", "seat", "players", "model"}, or None (not joined, or over)."""
+    for entry in model["m_sessions"]:
+        if entry["id"] == session_id:
+            return entry
     return None
 
 
@@ -143,7 +152,7 @@ class Client:
         self.device = device
         self.initial_state = self.state
         self.pending = []           # commands run locally, not synced yet
-        self.started = set()        # matches this client started (a finished one must never be started again)
+        self.joined = set()         # multiplayer sessions this client joined (a finished one must never be joined again)
         self.timestamp = 0
         if "sequence" in session:   # signed in to a player that may have played already
             self._adopt(session["state"])
@@ -159,8 +168,7 @@ class Client:
 
     def _adopt(self, state):
         self.state, self.pending = state, []
-        joined = {m["matchId"] for m in self.server_matches() if m["joined"]}
-        self.started = set(self.ongoing()) | joined
+        self.joined = set(self.sessions()) | {s["sessionId"] for s in self.server_sessions() if s["joined"]}
 
     def reload(self):
         """Drops the local commands and goes on from the server's state (another device synced first)."""
@@ -198,18 +206,16 @@ class Client:
         self.pending.append(cmd)
         return executed[0]
 
-    def match(self, match_id):
-        return match_of(self.model, match_id)
+    def session(self, session_id):
+        return session_of(self.model, session_id)
 
-    def ongoing(self):
-        return {entry["key"]: entry["value"] for entry in self.model["m_ongoingMatches"]}
+    def sessions(self):
+        """The sessions the player is in and that are not over: {id: entry}."""
+        return {entry["id"]: entry for entry in self.model["m_sessions"]}
 
-    def is_white(self, match_id):
-        return self.match(match_id)["whiteStarterUID"] == self.id
-
-    def my_turn(self, match_id):
-        match = self.match(match_id)
-        return match is not None and (match["plies"] % 2 == 0) == (match["whiteStarterUID"] == self.id)
+    def actions_applied(self, session_id):
+        """How many actions of the session this copy has applied (the index of the next one)."""
+        return self.session(session_id)["model"]["m_totalCommandsExecuted"]
 
     # ---- network, with retries ----
 
@@ -246,68 +252,90 @@ class Client:
         request_id = uuid.uuid4().hex
         return self.call("POST", f"/players/{self.id}/matchmaking", {"requestId": request_id})
 
-    def server_matches(self):
-        status, reply = self.call("GET", f"/players/{self.id}/matches")
+    def server_sessions(self):
+        status, reply = self.call("GET", f"/players/{self.id}/multiplayer")
         assert status == 200, reply
-        return reply["matches"]
+        return reply["sessions"]
 
-    def server_match(self, match_id, from_ply=0):
-        status, reply = self.call("GET", f"/players/{self.id}/matches/{match_id}?from={from_ply}")
+    def server_session(self, session_id, from_index=0):
+        status, reply = self.call("GET", f"/players/{self.id}/multiplayer/{session_id}?from={from_index}")
         assert status == 200, reply
         return reply
 
     def wait(self, seconds=1):
-        """Long poll the inbox; the messages only say "look again", the content comes from the match endpoints."""
+        """Long poll the inbox; the messages only say "look again", the content comes from the multiplayer endpoints."""
         status, reply = self.call("GET", f"/players/{self.id}/inbox?wait={seconds}")
         return reply.get("messages", []) if status == 200 else []
 
-    def post_move(self, match_id, body):
-        """Posts a move until the server answers. A lost reply is detected by finding our move at that ply."""
+    def post_action(self, session_id, action):
+        """Posts an action until the server answers. A lost reply is detected by finding our action at its index."""
+        index = action["m_sequenceNumber"]
         while True:
             try:
-                status, reply = self.api.call("POST", f"/players/{self.id}/matches/{match_id}/moves", body, self.token)
+                status, reply = self.api.call("POST", f"/players/{self.id}/multiplayer/{session_id}/actions", {"action": action}, self.token)
             except Lost:
                 continue
-            taken = (reply.get("status") == "wrong_ply" and reply["plies"] > body["ply"]) or reply.get("status") == "match_finished"
+            taken = (reply.get("status") == "wrong_index" and reply["actions"] > index) or reply.get("status") == "session_finished"
             if status == 409 and taken:
-                moves = self.server_match(match_id, body["ply"])["moves"]
-                if moves and all(moves[0][k] == body[k] for k in ("whiteTurn", "moverIndex", "targetIndex", "promotionType")):
-                    self.api.stats.add("moves recovered")
+                posted = self.server_session(session_id, index)["actionList"]
+                if posted and posted[0]["index"] == index and posted[0]["action"] == action:
+                    self.api.stats.add("actions recovered")
                     return 200, {"status": "accepted", "recovered": True}
             return status, reply
 
-    # ---- playing ----
+    # ---- multiplayer ----
 
-    def start(self, info):
-        """Starts a match the server created (from GET .../matches or a match message)."""
-        ok = self.issue("PlayerInitiateMatchCommand", m_matchUID=info["matchId"], m_enemyUID=info["enemyUID"],
-                        m_whiteStarterUID=info["whiteStarterUID"])
-        assert ok, f"player {self.id} could not start match {info['matchId']}"
-        self.started.add(info["matchId"])
+    def join(self, info):
+        """Joins a session the server created (from GET .../multiplayer or a session message)."""
+        ok = self.issue("JoinSession", m_sessionID=info["sessionId"], m_players=info["players"])
+        assert ok, f"player {self.id} could not join session {info['sessionId']}"
+        self.joined.add(info["sessionId"])
 
     def catch_up(self):
-        """Starts new matches and applies the moves this client missed (the opponent's, and its own posted from
-        another device). Returns the moves applied. A finished match the player never started (another device
-        played it and never synced) is started and replayed too, or its points would be lost."""
+        """Joins new sessions and applies the actions this client missed (the others', and its own posted from another
+        device). Returns the actions applied as (session id, {"index", "seat", "action"}). A finished session the
+        player never joined (another device played it and never synced) is joined and replayed too, or what it gave
+        the player would be lost."""
         applied = []
-        for info in self.server_matches():
-            if info["matchId"] not in self.started and (info["result"] == "ongoing" or not info["joined"]):
-                self.start(info)
-        for match_id, match in self.ongoing().items():
-            for move in self.server_match(match_id, match["plies"])["moves"]:
-                ok = self.issue("ApplyMoveToMatchCommand", m_matchUID=match_id, m_ply=move["ply"], m_whiteTurn=move["whiteTurn"],
-                                m_moverIndex=move["moverIndex"], m_targetIndex=move["targetIndex"],
-                                m_promotionType=move["promotionType"])
-                assert ok, f"player {self.id}: the server's move {move} does not apply locally"
-                applied.append((match_id, move))
+        for info in self.server_sessions():
+            if info["sessionId"] not in self.joined and (info["result"] == "ongoing" or not info["joined"]):
+                self.join(info)
+        for session_id in list(self.sessions()):
+            for posted in self.server_session(session_id, self.actions_applied(session_id))["actionList"]:
+                ok = self.issue("ApplySessionAction", m_sessionID=session_id, m_seat=posted["seat"], m_action=posted["action"])
+                assert ok, f"player {self.id}: the server's action {posted} does not apply locally"
+                applied.append((session_id, posted))
         return applied
 
-    def move(self, match_id, mover, target, promotion=QUEEN, send=True):
-        """Applies the move locally, then posts it. Returns (executed locally, post reply or None, the move)."""
-        match = self.match(match_id)
-        white, ply = match["whiteStarterUID"] == self.id, match["plies"]
-        body = {"ply": ply, "whiteTurn": white, "moverIndex": mover, "targetIndex": target, "promotionType": promotion}
-        ok = self.issue("ApplyMoveToMatchCommand", m_matchUID=match_id, m_ply=ply, m_whiteTurn=white, m_moverIndex=mover,
-                        m_targetIndex=target, m_promotionType=promotion)
-        posted = self.post_move(match_id, body) if send and ok else None
-        return ok, posted, body
+    def action(self, session_id, command_id, **fields):
+        """A session command for the next index of this client's copy of the session."""
+        entry = self.session(session_id)
+        self.timestamp = max(self.timestamp, self.clock(), entry["model"]["m_timestamp"])
+        return {"m_modelID": session_id, "m_timestamp": self.timestamp, "m_sequenceNumber": entry["model"]["m_totalCommandsExecuted"],
+                "m_commandID": command_id, **fields}
+
+    def act(self, session_id, command_id, send=True, **fields):
+        """Applies an action of this player's seat locally, then posts it. Returns (executed locally, post reply or None,
+        the action)."""
+        seat = self.session(session_id)["seat"]
+        action = self.action(session_id, command_id, **fields)
+        ok = self.issue("ApplySessionAction", m_sessionID=session_id, m_seat=seat, m_action=action)
+        posted = self.post_action(session_id, action) if send and ok else None
+        return ok, posted, action
+
+    # ---- the sample game (game_chess): its session command and whose turn it is ----
+
+    def move(self, session_id, mover, target, promotion=QUEEN, send=True):
+        return self.act(session_id, "ChessMove", send, moverIndex=mover, targetIndex=target, promotionType=promotion)
+
+    def chess_move(self, session_id, mover, target, promotion=QUEEN, index=None):
+        """A ChessMove action for this client's copy of the session (or for `index`), not applied."""
+        action = self.action(session_id, "ChessMove", moverIndex=mover, targetIndex=target, promotionType=promotion)
+        return action if index is None else {**action, "m_sequenceNumber": index}
+
+    def is_white(self, session_id):
+        return self.session(session_id)["seat"] == 0
+
+    def my_turn(self, session_id):
+        entry = self.session(session_id)
+        return entry is not None and entry["model"]["totalMoves"] % 2 == entry["seat"]

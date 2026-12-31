@@ -1,26 +1,33 @@
-// Game binary. One is compiled for every game logic version + data version pair, for example
-//     chess/logic/1.0.0 + chess/data/2026_12_28
-// (the build puts them in the include path as logic/ and data/, and defines LOGIC_VERSION and DATA_VERSION).
-// It only creates and simulates player models: comparing states is the server's job.
+// Game worker. One is compiled for every game logic version + data version pair, from the code generated from the
+// game's LRL rules (build_models.sh --cpp):
+//     <game>/generated/cpp/logic/<version>/game_logic.h     the rules
+//     <game>/generated/cpp/data/<id>/game_data.h            the data
+//     <game>/generated/cpp/server/<version>/game_server.h   the referee (server only)
+// (the build puts them in the include path as logic/, data/ and server/, and defines LOGIC_VERSION and DATA_VERSION).
+// It knows nothing about the game: it only uses the LedgerGame and LedgerReferee interfaces (ledger/LedgerGame.h).
+// The Java (ledger/java/src/ledger/Worker.java) and Python (ledger/python/worker.py) workers do exactly the same.
 //
 //   --dumpData                                     print the data defaults as JSON (how the data JSONs are made)
-//   --dataVersion ID [--dataDir DIR]               load DIR/ID.json (default DIR: data) and give it to the model
+//   --info                                         print {"logicVersion","dataVersion","sessions","seats"}
+//   --dataVersion ID [--dataDir DIR]               load DIR/ID.json (default DIR: data)
 //     --newPlayerId ID [--outDir DIR]              write a new player model to DIR/ID.json
 //     --playerModel FILE --commandsToApply FILE    apply the commands in order and write the player model
 //         [--output FILE] [--maxTimestamp T]       to FILE (default result.json); prints a status line
 //     --socket PATH                                serve requests on a unix socket, one JSON line each:
 //         {"newPlayerId": 7}
 //         {"playerModel": "<json text>", "commands": [...], "maxTimestamp": 123}
-//         {"match": "<json text>" or "" for a new match, "matchId": 3, "command": {...}, "timestamp": 123}
+//         {"session": "<json text>" or "" for a new one, "sessionId": 3, "seat": 0, "action": {...}}
+//         {"info": true}
 //
-// A "match" request applies one move to the server's own copy of a match (see MatchReferee in player.h):
-// the reply says if it executed, the new match JSON and the result ("ongoing", "white", "black" or "draw").
-//
-// Simulation stops after a SelectDataAndVersion command: the reply's "switchTo" tells the server which binary
+// Simulation stops after a SelectDataAndVersion command: the reply's "switchTo" tells the server which worker
 // continues with the remaining commands.
+//
+// A "session" request applies one action to the server's copy of a multiplayer session: it must be allowed by the
+// referee (CanAct) and execute. The reply has "executed" (and "reason" when it did not: "finished", "not_allowed",
+// "illegal"), the session JSON after it, the referee's result and the action as it is stored ("action").
 
-#include "logic/player.h"
-#include "SelectDataAndVersionCommand.h"
+#include "server/game_server.h"
+#include "ledger/LedgerGame.h"
 #include "LineSocket.h"
 
 #include <cstdio>
@@ -36,9 +43,8 @@
 #endif
 
 using ledger::Json;
-using Data = PlayerModel::DataType;
 
-static std::shared_ptr<const Data> g_data;
+static const LedgerGame& game() { return ledger_generated::Game(); }
 
 static bool readFile(const std::string& path, std::string& out)
 {
@@ -57,15 +63,15 @@ static bool writeFile(const std::string& path, const std::string& text)
     return static_cast<bool>(file);
 }
 
-// what a request produces: the reply sent back as JSON
+// what a player request produces: the reply sent back as JSON
 struct Result
 {
     bool ok = true;
     std::string error;
     uint32_t applied = 0;
     std::vector<bool> executed;  // per applied command: did it execute (false: it failed and changed nothing)
-    Json switchTo;            // {"data": ..., "version": ...} when a SelectDataAndVersion stopped the simulation
-    std::string playerModel;  // the player model JSON, exactly as serialized
+    Json switchTo;               // {"data": ..., "version": ...} when a SelectDataAndVersion stopped the simulation
+    std::string playerModel;     // the player model JSON, exactly as serialized
 
     Json toJson(bool withPlayerModel) const
     {
@@ -77,7 +83,8 @@ struct Result
         for (bool e : executed) executedJson.push_back(ledger::Bool(e));
         reply.emplace_back("executed", Json::array(std::move(executedJson)));
         reply.emplace_back("switchTo", switchTo);
-        if (withPlayerModel) reply.emplace_back("playerModel", ledger::Str(playerModel));
+        // a request that failed before there was a player has none (like the Java and Python workers)
+        if (withPlayerModel && !playerModel.empty()) reply.emplace_back("playerModel", ledger::Str(playerModel));
         return Json::object(std::move(reply));
     }
 };
@@ -90,47 +97,41 @@ static Result failure(const std::string& error)
     return result;
 }
 
-// ---- the two things a binary does ----
+// ---- players ----
 
 static Result createPlayer(uint32_t playerID)
 {
-    auto playerModel = std::make_shared<PlayerModel>();
-    playerModel->SetModelID(playerID);
-    playerModel->InitVersions(LOGIC_VERSION, DATA_VERSION);
-    playerModel->SetData(g_data);
+    auto player = game().CreatePlayer(playerID);
+    player->InitVersions(LOGIC_VERSION, DATA_VERSION);
 
     Result result;
-    result.playerModel = playerModel->ToJson();
+    result.playerModel = player->ToJson();
     return result;
 }
 
 static Result simulate(const std::string& playerModelJson, const Json& commands, uint64_t maxTimestamp)
 {
-    auto playerModel = std::make_shared<PlayerModel>();
+    std::shared_ptr<LedgerPlayerModel> player;
+    try { player = game().LoadPlayer(cpp2json::parse(playerModelJson)); }
+    catch (const std::exception& e) { return failure(std::string("invalid player model: ") + e.what()); }
 
-    std::string error;
-    if (!cpp2json::try_from_json(playerModelJson, *playerModel, &error)) return failure("invalid player model: " + error);
-    if (playerModel->GetLogicVersion() != LOGIC_VERSION || playerModel->GetDataVersion() != DATA_VERSION)
+    if (player->GetLogicVersion() != LOGIC_VERSION || player->GetDataVersion() != DATA_VERSION)
     {
-        return failure("player model uses " + playerModel->GetLogicVersion() + "/" + playerModel->GetDataVersion() +
-                       ", this binary is " LOGIC_VERSION "/" DATA_VERSION);
+        return failure("player model uses " + player->GetLogicVersion() + "/" + player->GetDataVersion() +
+                       ", this worker is " LOGIC_VERSION "/" DATA_VERSION);
     }
     if (!commands.isArray()) return failure("commands must be an array");
 
-    playerModel->SetData(g_data);
-
     LedgerManager manager;
-    manager.InitializeWithModel(playerModel);
+    manager.InitializeWithModel(player);
     manager.SetMaxAcceptedTimestamp(maxTimestamp);
 
     Result result;
+    std::string error;
 
     for (const Json& commandJson : commands.asArray())
     {
-        std::string commandID;
-        if (!ledger::ReadString(commandJson, "m_commandID", commandID, 128)) { error = "command without m_commandID"; break; }
-
-        auto command = ledger::CreateCommand(commandID, ledger::Dump(commandJson), &error);
+        auto command = game().CreateCommand(commandJson, error);
         if (command == nullptr) break;
 
         // the client logged each command with the sequence number it got, the replay must give the same one
@@ -161,61 +162,93 @@ static Result simulate(const std::string& playerModelJson, const Json& commands,
         result.ok = false;
         result.error = "command " + std::to_string(result.applied) + ": " + error;
     }
-    result.playerModel = playerModel->ToJson();
+    result.playerModel = player->ToJson();
     return result;
 }
 
-static Json applyMatchMove(const std::string& matchJson, uint32_t matchID, const Json& commandJson, uint64_t timestamp)
+// ---- sessions (the server's copy) ----
+
+static Json sessionReply(bool ok, const std::string& error, bool executed, const std::string& reason, const std::string& session,
+                         const std::string& result, const std::string& action)
 {
-    auto reply = [](bool ok, const std::string& error, bool executed, const std::string& match, const std::string& result)
-    {
-        Json::Object out;
-        out.emplace_back("ok", ledger::Bool(ok));
-        if (!ok) out.emplace_back("error", ledger::Str(error));
-        out.emplace_back("executed", ledger::Bool(executed));
-        out.emplace_back("match", ledger::Str(match));
-        out.emplace_back("result", ledger::Str(result));
-        return Json::object(std::move(out));
-    };
+    Json::Object out;
+    out.emplace_back("ok", ledger::Bool(ok));
+    if (!ok) out.emplace_back("error", ledger::Str(error));
+    out.emplace_back("executed", ledger::Bool(executed));
+    if (!reason.empty()) out.emplace_back("reason", ledger::Str(reason));
+    out.emplace_back("session", ledger::Str(session));
+    out.emplace_back("result", ledger::Str(result));
+    out.emplace_back("action", ledger::Str(action));
+    return Json::object(std::move(out));
+}
 
-    auto match = std::make_shared<MatchReferee::Model>();
+static Json applySessionAction(const std::string& sessionJson, uint32_t sessionID, int32_t seat, const Json& actionJson)
+{
+    const LedgerReferee* referee = ledger_generated::Referee();
+    if (!game().HasSessions() || referee == nullptr) return sessionReply(false, "this game has no sessions", false, "", "", "", "");
+    if (seat < 0 || seat >= referee->Seats()) return sessionReply(false, "invalid seat", false, "", "", "", "");
+
+    std::shared_ptr<LedgerModel> session;
+    try { session = sessionJson.empty() ? game().CreateSession(sessionID, referee->Seats()) : game().LoadSession(cpp2json::parse(sessionJson)); }
+    catch (const std::exception& e) { return sessionReply(false, std::string("invalid session: ") + e.what(), false, "", "", "", ""); }
+    if (session->GetModelID() != sessionID) return sessionReply(false, "session id mismatch", false, "", "", "", "");
+
     std::string error;
-    if (matchJson.empty()) match->SetModelID(matchID);
-    else if (!cpp2json::try_from_json(matchJson, *match, &error)) return reply(false, "invalid match: " + error, false, "", "");
-    if (match->GetModelID() != matchID) return reply(false, "match id mismatch", false, "", "");
-    MatchReferee::SetData(*match, *g_data);
+    auto action = game().CreateSessionCommand(actionJson, error);
+    if (action == nullptr) return sessionReply(false, "invalid action: " + error, false, "", "", "", "");
 
-    auto command = std::make_shared<MatchReferee::MoveCommand>();
-    if (!ledger::LoadStrict(ledger::Dump(commandJson), *command, &error)) return reply(false, "invalid command: " + error, false, "", "");
+    const std::string before = session->ToJson();
+    std::string result = referee->Result(*session);
+    if (result != "ongoing") return sessionReply(true, "", false, "finished", before, result, "");
+    if (!referee->CanAct(*session, seat)) return sessionReply(true, "", false, "not_allowed", before, result, "");
 
     LedgerManager manager;
-    manager.InitializeWithModel(match);
-    bool executed = manager.IssueCommand(command, timestamp);
+    manager.InitializeWithModel(session);
+    action->SetSeat(seat);
+    auto issued = manager.IssueCommandEx(action, action->GetTimestamp(), action->GetSequenceNumber());
+    if (issued != LedgerManager::IssueResult::Executed)
+    {
+        // an action that does not execute is never stored: the server's copy stays as it was
+        return sessionReply(true, "", false, issued == LedgerManager::IssueResult::Failed ? "illegal" : "rejected", before, result, "");
+    }
+    return sessionReply(true, "", true, "", session->ToJson(), referee->Result(*session), action->ToJson());
+}
 
-    return reply(true, "", executed, match->ToJson(), MatchReferee::Result(*match));
+static Json info()
+{
+    const LedgerReferee* referee = ledger_generated::Referee();
+    Json::Object out;
+    out.emplace_back("ok", ledger::Bool(true));
+    out.emplace_back("logicVersion", ledger::Str(LOGIC_VERSION));
+    out.emplace_back("dataVersion", ledger::Str(DATA_VERSION));
+    out.emplace_back("sessions", ledger::Bool(game().HasSessions() && referee != nullptr));
+    out.emplace_back("seats", ledger::Int(referee != nullptr ? referee->Seats() : 0));
+    return Json::object(std::move(out));
 }
 
 // ---- requests from the server (socket) ----
 
-static std::string handleRequest(const std::string& line)
+static std::string handleRequestUnsafe(const std::string& line)
 {
     Json request;
     try { request = cpp2json::parse(line); }
     catch (const std::exception& e) { return ledger::Dump(failure(std::string("invalid request: ") + e.what()).toJson(false)); }
     if (!request.isObject()) return ledger::Dump(failure("request must be an object").toJson(false));
 
-    if (request.find("match") != nullptr)
+    if (request.find("info") != nullptr) return ledger::Dump(info());
+
+    if (request.find("session") != nullptr)
     {
-        std::string matchJson;
-        uint32_t matchID = 0;
-        uint64_t timestamp = 0;
-        const Json* command = request.find("command");
-        if (!ledger::ReadString(request, "match", matchJson, 64 * 1024 * 1024) || !ledger::ReadUint32(request, "matchId", matchID) ||
-            !ledger::ReadUint64(request, "timestamp", timestamp) || command == nullptr)
+        std::string sessionJson;
+        uint32_t sessionID = 0;
+        int32_t seat = 0;
+        const Json* action = request.find("action");
+        if (!ledger::ReadString(request, "session", sessionJson, 64 * 1024 * 1024) || !ledger::ReadUint32(request, "sessionId", sessionID) ||
+            !ledger::ReadInt32(request, "seat", seat) || action == nullptr)
         {
-            return ledger::Dump(failure("a match request needs match, matchId, command and timestamp").toJson(false));
+            return ledger::Dump(sessionReply(false, "a session request needs session, sessionId, seat and action", false, "", "", "", ""));
         }
-        return ledger::Dump(applyMatchMove(matchJson, matchID, *command, timestamp));
+        return ledger::Dump(applySessionAction(sessionJson, sessionID, seat, *action));
     }
 
     uint32_t playerID = 0;
@@ -239,6 +272,13 @@ static std::string handleRequest(const std::string& line)
     return ledger::Dump(simulate(playerModelJson, *commands, maxTimestamp).toJson(true));
 }
 
+// a bug in the game's rules (an index out of range, ...) fails the request, not the worker
+static std::string handleRequest(const std::string& line)
+{
+    try { return handleRequestUnsafe(line); }
+    catch (const std::exception& e) { return ledger::Dump(failure(std::string("internal error: ") + e.what()).toJson(false)); }
+}
+
 // ---- command line ----
 
 int main(int argc, char** argv)
@@ -254,26 +294,34 @@ int main(int argc, char** argv)
 
     if (args.count("--dumpData"))
     {
-        std::printf("%s\n", cpp2json::to_json(Data{}).c_str());
+        std::printf("%s\n", game().DefaultDataJson().c_str());
+        return 0;
+    }
+    if (args.count("--info"))
+    {
+        std::printf("%s\n", ledger::Dump(info()).c_str());
         return 0;
     }
 
-    // the data this binary was compiled for, with the values from its JSON
+    // the data this worker was compiled for, with the values from its JSON
     std::string dataVersion = arg("--dataVersion");
     if (dataVersion != DATA_VERSION)
     {
-        std::fprintf(stderr, "--dataVersion must be " DATA_VERSION " for this binary\n");
+        std::fprintf(stderr, "--dataVersion must be " DATA_VERSION " for this worker\n");
         return 2;
     }
-    std::string dataText, error;
-    auto data = std::make_shared<Data>();
+    std::string dataText;
     std::string dataPath = arg("--dataDir", "data") + "/" + dataVersion + ".json";
-    if (!readFile(dataPath, dataText) || !ledger::LoadStrict(dataText, *data, &error))
+    try
     {
-        std::fprintf(stderr, "cannot load %s %s\n", dataPath.c_str(), error.c_str());
+        if (!readFile(dataPath, dataText)) throw lrl::JsonError("cannot read the file");
+        game().LoadData(cpp2json::parse(dataText));
+    }
+    catch (const std::exception& e)
+    {
+        std::fprintf(stderr, "cannot load %s: %s\n", dataPath.c_str(), e.what());
         return 2;
     }
-    g_data = data;
 
     if (args.count("--socket"))
     {
@@ -317,6 +365,6 @@ int main(int argc, char** argv)
         return result.ok ? 0 : 1;
     }
 
-    std::fprintf(stderr, "usage: see the top of cpp/src/main.cpp\n");
+    std::fprintf(stderr, "usage: see the top of ledger/cpp/src/main.cpp\n");
     return 2;
 }

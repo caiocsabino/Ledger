@@ -52,6 +52,14 @@ public:
     virtual std::string ToJson() const = 0;
 
 protected:
+    // For commands loaded from JSON: the header they were logged with (the manager checks it when issuing).
+    void RestoreHeader(uint32_t modelID, uint64_t timestamp, int64_t sequenceNumber)
+    {
+        m_modelID = modelID;
+        m_timestamp = timestamp;
+        m_sequenceNumber = sequenceNumber;
+    }
+
     uint32_t m_modelID;
 
     std::string m_commandID;

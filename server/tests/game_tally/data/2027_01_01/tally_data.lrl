@@ -1,0 +1,7 @@
+// The values of the tally test game.
+module tally;
+
+data TallyData {
+    int Target = 10;
+    int PointsForWin = 2;
+}

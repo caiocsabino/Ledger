@@ -1,52 +1,22 @@
-"""Helpers shared by the emitters."""
-from lrl_front import is_list, elem, is_prim, is_ref
+"""Helpers shared by the emitters (the analyses they share, such as mutated_fixpoint, are in lrl_front)."""
+
 
 def cap(name):
     return name[0].upper() + name[1:]
 
-def default_value_kind(t):
-    return {"int": "0", "long": "0", "bool": "false", "string": '""'}.get(t)
 
-def walk_exprs(node, fn):
-    """Calls fn on every expression node reachable from a statement list / expression."""
-    if isinstance(node, list):
-        for x in node: walk_exprs(x, fn)
-        return
-    if node is None or not hasattr(node, "kind"):
-        return
-    fn(node)
-    for k, v in node.__dict__.items():
-        if k in ("ty", "kind", "line", "method", "target_cls"):
-            continue
-        if isinstance(v, list):
-            for x in v:
-                if hasattr(x, "kind"): walk_exprs(x, fn)
-        elif hasattr(v, "kind"):
-            walk_exprs(v, fn)
+COMMAND_HEADER = ("m_modelID", "m_timestamp", "m_sequenceNumber", "m_commandID")
+MODEL_HEADER = ("m_modelID", "m_timestamp", "m_totalCommandsExecuted")
+PLAYER_HEADER = MODEL_HEADER + ("m_createdLogicVersion", "m_createdDataVersion", "m_logicVersion", "m_dataVersion", "m_sessions")
 
-def mutated_params(method):
-    """Names of reference-typed params that the body may modify (conservative)."""
-    names = {n for t, n in method.params if is_ref(t)}
-    out = set()
-    def root(e):
-        while e is not None and e.kind in ("index", "field"):
-            e = e.obj
-        if e is not None and e.kind == "call": return None
-        return e.name if e is not None and e.kind == "name" else None
-    def visit(n):
-        if n.kind == "assign":
-            r = root(n.target)
-            if r in names: out.add(r)
-        if n.kind == "call":
-            if getattr(n, "builtin", "") in ("list.add", "list.clear", "list.removeLast"):
-                r = root(n.obj)
-                if r in names: out.add(r)
-            # passed on to another method: assume it may be modified there
-            for a in n.args:
-                if a.kind == "name" and a.name in names: out.add(a.name)
-            m = getattr(n, "method", None)
-            if m is not None and not m.const and n.obj is not None:
-                r = root(n.obj)
-                if r in names: out.add(r)
-    walk_exprs(method.body, visit)
-    return out
+
+def json_keys(c):
+    """Every key the JSON of a class, data, model or command may have: loading is strict, an unknown key rejects it
+    (a command with a field its rules do not know is not the command the player ran)."""
+    if c.kind == "command":
+        header = COMMAND_HEADER
+    elif c.kind == "model":
+        header = PLAYER_HEADER if c.role == "player" else MODEL_HEADER
+    else:
+        header = ()
+    return list(header) + [f.name for f in c.fields]

@@ -1,0 +1,23 @@
+// The server's rules for a chess match (logic 2.0.0). Only the server builds this: a player cannot change them.
+// The players' commands that apply the match's moves are checked by the server itself (every move a player applies
+// must be the one the server accepted), so a player cannot change the opponent's moves either.
+module chess;
+
+referee ChessReferee {
+    // seat 0 plays white (the first player in the matchmaking queue), seat 1 black
+    const int seats() { return 2; }
+
+    // only the side to move may move
+    const bool canAct(ChessMatch match, int seat) {
+        return match.isWhitePlaying() == (seat == 0);
+    }
+
+    // "ongoing", "white" (white won), "black" (black won) or "draw"
+    const string result(ChessMatch match) {
+        int state = match.gameState();
+        if (state == GAME_ONGOING) { return "ongoing"; }
+        if (state == WHITE_WIN) { return "white"; }
+        if (state == WHITE_LOSE) { return "black"; }
+        return "draw";
+    }
+}

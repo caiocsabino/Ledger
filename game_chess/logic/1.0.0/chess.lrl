@@ -1,0 +1,447 @@
+// Chess, logic 1.0.0. Translated by build_models.sh into C++, Java and Python (generated/).
+//
+// The board is 64 cells, index = row * 8 + col (a1 = 0, h1 = 7, a8 = 56). A white piece is its type, a black piece
+// is DIVIDER + its type, an empty cell is 0. A match is a session of 2 seats: seat 0 plays white, seat 1 black.
+module chess;
+
+const int PAWN = 1;
+const int BISHOP = 2;
+const int ROOK = 3;
+const int KNIGHT = 4;
+const int QUEEN = 5;
+const int KING = 6;
+
+const int GAME_ONGOING = 0;
+const int WHITE_WIN = 1;
+const int WHITE_LOSE = 2;
+const int STALE_MATE = 3;
+const int DRAW_INSUFFICIENT_MATERIAL = 4;
+const int DRAW_FIFTY_MOVES = 5;
+const int DRAW_REPETITION = 6;
+
+const int NO_CELL = 64;
+const int DIVIDER = 100;
+const string WHITE_PIECES = ".PBRNQK";
+const string BLACK_PIECES = ".pbrnqk";
+
+// The match both players and the server keep a copy of. It only changes through ChessMove actions.
+session model ChessMatch {
+    list<int> board = new list<int>(64, 0);
+    int totalMoves = 0;
+    // cell jumped over by the pawn that just moved 2 cells, NO_CELL if the last move was something else
+    int enPassantIndex = NO_CELL;
+    // used for castling, a rook that was taken also counts as moved
+    bool hasWhiteKingMoved = false;
+    bool hasWhiteLeftRookMoved = false;
+    bool hasWhiteRightRookMoved = false;
+    bool hasBlackKingMoved = false;
+    bool hasBlackLeftRookMoved = false;
+    bool hasBlackRightRookMoved = false;
+    // every position since the last pawn move or taken piece (including the current one), used for the draw rules
+    list<string> positionHistory = new list<string>();
+
+    void initialSetup(int seats) {
+        initBoard();
+        positionHistory.add(getPositionKey());
+    }
+
+    void initBoard() {
+        for i in 0..64 {
+            board[i] = 0;
+        }
+        board[indexFrom(0, 0)] = ROOK;
+        board[indexFrom(0, 1)] = KNIGHT;
+        board[indexFrom(0, 2)] = BISHOP;
+        board[indexFrom(0, 3)] = QUEEN;
+        board[indexFrom(0, 4)] = KING;
+        board[indexFrom(0, 5)] = BISHOP;
+        board[indexFrom(0, 6)] = KNIGHT;
+        board[indexFrom(0, 7)] = ROOK;
+        for col in 0..8 {
+            board[indexFrom(1, col)] = PAWN;
+        }
+        board[indexFrom(7, 0)] = DIVIDER + ROOK;
+        board[indexFrom(7, 1)] = DIVIDER + KNIGHT;
+        board[indexFrom(7, 2)] = DIVIDER + BISHOP;
+        board[indexFrom(7, 3)] = DIVIDER + QUEEN;
+        board[indexFrom(7, 4)] = DIVIDER + KING;
+        board[indexFrom(7, 5)] = DIVIDER + BISHOP;
+        board[indexFrom(7, 6)] = DIVIDER + KNIGHT;
+        board[indexFrom(7, 7)] = DIVIDER + ROOK;
+        for col in 0..8 {
+            board[indexFrom(6, col)] = DIVIDER + PAWN;
+        }
+    }
+
+    static int indexFrom(int row, int col) { return row * 8 + col; }
+    static int rowFromIndex(int index) { return index / 8; }
+    static int colFromIndex(int index) { return index % 8; }
+
+    const int pieceAt(int index) { return board[index]; }
+    const int moveCount() { return totalMoves; }
+
+    // moves the piece and, if it is an en passant, also removes the pawn that was overtaken
+    static void movePiece(list<int> b, int moverIndex, int targetIndex) {
+        bool isPawn = b[moverIndex] == PAWN || b[moverIndex] == DIVIDER + PAWN;
+        bool isChangingCol = colFromIndex(moverIndex) != colFromIndex(targetIndex);
+        if (isPawn && isChangingCol && b[targetIndex] == 0) {
+            b[indexFrom(rowFromIndex(moverIndex), colFromIndex(targetIndex))] = 0;
+        }
+        b[targetIndex] = b[moverIndex];
+        b[moverIndex] = 0;
+    }
+
+    // en passant only makes a position different if a pawn can really do it
+    const bool isEnPassantPossible() {
+        if (enPassantIndex == NO_CELL || !data().PawnSkipFirstTileAllowed) { return false; }
+        bool whiteTurn = totalMoves % 2 == 0;
+        list<int> positions = getPositions(whiteTurn, board);
+        for i in 0..positions.size() {
+            int position = positions[i];
+            if (board[position] != PAWN && board[position] != DIVIDER + PAWN) { continue; }
+            if (!isPossibleToReachIncludingTaking(position, enPassantIndex, whiteTurn, board)) { continue; }
+            list<int> newBoard = board.copy();
+            movePiece(newBoard, position, enPassantIndex);
+            if (!isKingInCheck(whiteTurn, newBoard)) { return true; }
+        }
+        return false;
+    }
+
+    // 2 positions are the same if the pieces, the turn, the castling rights and the en passant are the same
+    const string getPositionKey() {
+        string key = "";
+        for i in 0..64 {
+            int piece = board[i];
+            if (piece > DIVIDER) {
+                key = key + substring(BLACK_PIECES, piece - DIVIDER, piece - DIVIDER + 1);
+            } else {
+                key = key + substring(WHITE_PIECES, piece, piece + 1);
+            }
+        }
+        key = key + (totalMoves % 2 == 0 ? " w " : " b ");
+        if (!hasWhiteKingMoved && !hasWhiteRightRookMoved) { key = key + "K"; }
+        if (!hasWhiteKingMoved && !hasWhiteLeftRookMoved) { key = key + "Q"; }
+        if (!hasBlackKingMoved && !hasBlackRightRookMoved) { key = key + "k"; }
+        if (!hasBlackKingMoved && !hasBlackLeftRookMoved) { key = key + "q"; }
+        if (isEnPassantPossible()) { key = key + " " + str(enPassantIndex); }
+        return key;
+    }
+
+    // true if no sequence of moves can end in checkmate: only kings, plus 1 knight or bishops that are all on the same cell color
+    const bool isMaterialInsufficient() {
+        int knights = 0;
+        int lightBishops = 0;
+        int darkBishops = 0;
+        for i in 0..64 {
+            int type = board[i] > DIVIDER ? board[i] - DIVIDER : board[i];
+            if (type == PAWN || type == ROOK || type == QUEEN) { return false; }
+            bool isLightCell = (rowFromIndex(i) + colFromIndex(i)) % 2 == 1;
+            if (type == KNIGHT) { knights++; }
+            if (type == BISHOP && isLightCell) { lightBishops++; }
+            if (type == BISHOP && !isLightCell) { darkBishops++; }
+        }
+        if (knights > 0) { return knights == 1 && lightBishops == 0 && darkBishops == 0; }
+        return lightBishops == 0 || darkBishops == 0;
+    }
+
+    // the draws that can happen while there are still legal moves, GAME_ONGOING if there is none
+    const int getDrawState() {
+        if (isMaterialInsufficient()) { return DRAW_INSUFFICIENT_MATERIAL; }
+        // 50 moves of each player without a pawn move or a taken piece (the first position is the one before them)
+        if (positionHistory.size() > 100) { return DRAW_FIFTY_MOVES; }
+        int repetitions = 0;
+        string last = positionHistory[positionHistory.size() - 1];
+        for i in 0..positionHistory.size() {
+            if (positionHistory[i] == last) { repetitions++; }
+        }
+        return repetitions >= 3 ? DRAW_REPETITION : GAME_ONGOING;
+    }
+
+    const bool isWhitePlaying() { return totalMoves % 2 == 0; }
+
+    const bool canMove(int moverIndex, int targetIndex) {
+        if (moverIndex < 0 || targetIndex < 0 || moverIndex >= 64 || targetIndex >= 64) { return false; }
+        if (gameState() != GAME_ONGOING) { return false; }
+        bool whiteTurn = totalMoves % 2 == 0;
+        bool whiteMoving = board[moverIndex] < DIVIDER;
+        if ((whiteTurn && !whiteMoving) || (!whiteTurn && whiteMoving)) { return false; }
+        bool isTargetEmpty = board[targetIndex] == 0;
+        bool isTargetOccupiedByEnemy = whiteTurn ? board[targetIndex] >= DIVIDER : board[targetIndex] < DIVIDER;
+        if (!isTargetEmpty && !isTargetOccupiedByEnemy) { return false; }
+        if (!isPossibleToReachIncludingTaking(moverIndex, targetIndex, whiteTurn, board)) { return false; }
+        list<int> newBoard = board.copy();
+        movePiece(newBoard, moverIndex, targetIndex);
+        bool doesPlayerGetInCheckAfterMove = isKingInCheck(whiteTurn, newBoard);
+        return !doesPlayerGetInCheckAfterMove;
+    }
+
+    const list<int> getPossibleNewPositions(int candidateIndex, bool isWhiteTurn, list<int> b) {
+        list<int> positions = new list<int>();
+        for i in 0..64 {
+            if (isPossibleToReachIncludingTaking(candidateIndex, i, isWhiteTurn, b)) { positions.add(i); }
+        }
+        return positions;
+    }
+
+    const list<int> getPositions(bool isWhiteTurn, list<int> b) {
+        list<int> positions = new list<int>();
+        for i in 0..64 {
+            if (isWhiteTurn && b[i] > 0 && b[i] < DIVIDER) {
+                positions.add(i);
+            } else if (!isWhiteTurn && b[i] > DIVIDER) {
+                positions.add(i);
+            }
+        }
+        return positions;
+    }
+
+    // used to see if a check is in place
+    const bool isPossibleToReachIncludingTaking(int moverIndex, int targetIndex, bool isWhiteTurn, list<int> b) {
+        if (moverIndex == targetIndex) { return false; }
+        int moverType = isWhiteTurn ? b[moverIndex] : b[moverIndex] - DIVIDER;
+
+        if (moverType == PAWN) {
+            int row = rowFromIndex(moverIndex);
+            int col = colFromIndex(moverIndex);
+            if (isWhiteTurn) {
+                bool canMoveOneCel = (targetIndex == moverIndex + 8) && b[moverIndex + 8] == 0;
+                bool canMoveTwoCels = data().PawnSkipFirstTileAllowed && row == 1 && (targetIndex == moverIndex + 16) && b[moverIndex + 8] == 0 && b[moverIndex + 16] == 0;
+                bool canOvertakeLeft = col > 0 && (targetIndex == moverIndex + 7) && b[moverIndex + 7] > DIVIDER;
+                bool canOvertakeRight = col < 7 && (targetIndex == moverIndex + 9) && b[moverIndex + 9] > DIVIDER;
+                bool canEnPassantLeft = row == 4 && col > 0 && (targetIndex == moverIndex + 7) && targetIndex == enPassantIndex && b[targetIndex] == 0;
+                bool canEnPassantRight = row == 4 && col < 7 && (targetIndex == moverIndex + 9) && targetIndex == enPassantIndex && b[targetIndex] == 0;
+                return canMoveOneCel || canMoveTwoCels || canOvertakeLeft || canOvertakeRight || canEnPassantLeft || canEnPassantRight;
+            } else {
+                bool canMoveOneCel = (targetIndex == moverIndex - 8) && b[moverIndex - 8] == 0;
+                bool canMoveTwoCels = data().PawnSkipFirstTileAllowed && row == 6 && (targetIndex == moverIndex - 16) && b[moverIndex - 8] == 0 && b[moverIndex - 16] == 0;
+                bool canOvertakeLeft = col < 7 && (targetIndex == moverIndex - 7) && b[moverIndex - 7] > 0 && b[moverIndex - 7] < DIVIDER;
+                bool canOvertakeRight = col > 0 && (targetIndex == moverIndex - 9) && b[moverIndex - 9] > 0 && b[moverIndex - 9] < DIVIDER;
+                bool canEnPassantLeft = row == 3 && col < 7 && (targetIndex == moverIndex - 7) && targetIndex == enPassantIndex && b[targetIndex] == 0;
+                bool canEnPassantRight = row == 3 && col > 0 && (targetIndex == moverIndex - 9) && targetIndex == enPassantIndex && b[targetIndex] == 0;
+                return canMoveOneCel || canMoveTwoCels || canOvertakeLeft || canOvertakeRight || canEnPassantLeft || canEnPassantRight;
+            }
+        } else if (moverType == BISHOP) {
+            int startRow = rowFromIndex(moverIndex);
+            int startCol = colFromIndex(moverIndex);
+            bool rowDirection = rowFromIndex(targetIndex) > startRow;
+            bool colDirection = colFromIndex(targetIndex) > startCol;
+            int currentRow = startRow;
+            int currentCol = startCol;
+            while (true) {
+                int newRow = currentRow + (rowDirection ? 1 : -1);
+                int newCol = currentCol + (colDirection ? 1 : -1);
+                if (newRow < 0 || newCol < 0 || newRow >= 8 || newCol >= 8) { return false; }
+                int newIndex = indexFrom(newRow, newCol);
+                currentRow = newRow;
+                currentCol = newCol;
+                if (newIndex == targetIndex) {
+                    if (isWhiteTurn && (b[newIndex] > DIVIDER || b[newIndex] == 0)) {
+                        return true;
+                    } else if (!isWhiteTurn && b[newIndex] < DIVIDER) {
+                        return true;
+                    }
+                } else {
+                    if (b[newIndex] > 0) { return false; }
+                }
+            }
+        } else if (moverType == ROOK) {
+            int currentRow = rowFromIndex(moverIndex);
+            int currentCol = colFromIndex(moverIndex);
+            int targetRow = rowFromIndex(targetIndex);
+            int targetCol = colFromIndex(targetIndex);
+            if (currentRow != targetRow && currentCol != targetCol) { return false; }
+            int rowStep = targetRow == currentRow ? 0 : (targetRow > currentRow ? 1 : -1);
+            int colStep = targetCol == currentCol ? 0 : (targetCol > currentCol ? 1 : -1);
+            while (true) {
+                currentRow += rowStep;
+                currentCol += colStep;
+                int newIndex = indexFrom(currentRow, currentCol);
+                if (newIndex == targetIndex) {
+                    return isWhiteTurn ? (b[newIndex] > DIVIDER || b[newIndex] == 0) : b[newIndex] < DIVIDER;
+                }
+                if (b[newIndex] > 0) { return false; }
+            }
+        } else if (moverType == KNIGHT) {
+            int rowDiff = rowFromIndex(targetIndex) - rowFromIndex(moverIndex);
+            int colDiff = colFromIndex(targetIndex) - colFromIndex(moverIndex);
+            // 2 cells in one axis and 1 in the other
+            if (rowDiff * rowDiff + colDiff * colDiff != 5) { return false; }
+            return isWhiteTurn ? (b[targetIndex] > DIVIDER || b[targetIndex] == 0) : b[targetIndex] < DIVIDER;
+        } else if (moverType == QUEEN) {
+            int currentRow = rowFromIndex(moverIndex);
+            int currentCol = colFromIndex(moverIndex);
+            int rowDiff = rowFromIndex(targetIndex) - currentRow;
+            int colDiff = colFromIndex(targetIndex) - currentCol;
+            bool isStraight = rowDiff == 0 || colDiff == 0;
+            bool isDiagonal = rowDiff == colDiff || rowDiff == -colDiff;
+            if (!isStraight && !isDiagonal) { return false; }
+            int rowStep = rowDiff == 0 ? 0 : (rowDiff > 0 ? 1 : -1);
+            int colStep = colDiff == 0 ? 0 : (colDiff > 0 ? 1 : -1);
+            while (true) {
+                currentRow += rowStep;
+                currentCol += colStep;
+                int newIndex = indexFrom(currentRow, currentCol);
+                if (newIndex == targetIndex) {
+                    return isWhiteTurn ? (b[newIndex] > DIVIDER || b[newIndex] == 0) : b[newIndex] < DIVIDER;
+                }
+                if (b[newIndex] > 0) { return false; }
+            }
+        } else if (moverType == KING) {
+            int rowDiff = rowFromIndex(targetIndex) - rowFromIndex(moverIndex);
+            int colDiff = colFromIndex(targetIndex) - colFromIndex(moverIndex);
+            // castle: 2 cells sideways from the start cell, towards a rook in its corner, with nothing in between
+            int startRow = isWhiteTurn ? 0 : 7;
+            int startCol = 4;
+            bool isOnStartCell = moverIndex == indexFrom(startRow, startCol);
+            if (data().CastleAllowed && isOnStartCell && rowDiff == 0 && (colDiff == 2 || colDiff == -2)) {
+                int colStep = colDiff > 0 ? 1 : -1;
+                int rookCol = colDiff > 0 ? 7 : 0;
+                int ownRook = isWhiteTurn ? ROOK : DIVIDER + ROOK;
+                bool hasKingMoved = isWhiteTurn ? hasWhiteKingMoved : hasBlackKingMoved;
+                bool hasLeftRookMoved = isWhiteTurn ? hasWhiteLeftRookMoved : hasBlackLeftRookMoved;
+                bool hasRightRookMoved = isWhiteTurn ? hasWhiteRightRookMoved : hasBlackRightRookMoved;
+                if (hasKingMoved || (colDiff > 0 ? hasRightRookMoved : hasLeftRookMoved)) { return false; }
+                if (b[indexFrom(startRow, rookCol)] != ownRook) { return false; }
+                int col = startCol + colStep;
+                while (col != rookCol) {
+                    if (b[indexFrom(startRow, col)] > 0) { return false; }
+                    col += colStep;
+                }
+                // not allowed while in check or passing through an attacked cell (canMove checks the cell where it lands)
+                if (isKingInCheck(isWhiteTurn, b)) { return false; }
+                list<int> newBoard = b.copy();
+                movePiece(newBoard, moverIndex, indexFrom(startRow, startCol + colStep));
+                if (isKingInCheck(isWhiteTurn, newBoard)) { return false; }
+                return true;
+            }
+            // 1 cell in any direction
+            if (rowDiff < -1 || rowDiff > 1 || colDiff < -1 || colDiff > 1) { return false; }
+            return isWhiteTurn ? (b[targetIndex] > DIVIDER || b[targetIndex] == 0) : b[targetIndex] < DIVIDER;
+        }
+        return false;
+    }
+
+    // promotionType is only used when a pawn reaches the last row
+    bool applyMove(int moverIndex, int targetIndex, int promotionType) {
+        if (!canMove(moverIndex, targetIndex)) { return false; }
+        bool isPawn = board[moverIndex] == PAWN || board[moverIndex] == DIVIDER + PAWN;
+        bool isPromotion = isPawn && (rowFromIndex(targetIndex) == 0 || rowFromIndex(targetIndex) == 7);
+        bool isValidPromotionType = promotionType == BISHOP || promotionType == ROOK || promotionType == KNIGHT || promotionType == QUEEN;
+        if (isPromotion && !isValidPromotionType) { return false; }
+        bool isTaking = board[targetIndex] != 0;
+
+        movePiece(board, moverIndex, targetIndex);
+
+        // castle: canMove already validated it, a king only moves 2 cells sideways when castling
+        int movedPiece = board[targetIndex];
+        bool isKing = movedPiece == KING || movedPiece == DIVIDER + KING;
+        int colDiff = colFromIndex(targetIndex) - colFromIndex(moverIndex);
+        if (isKing && (colDiff == 2 || colDiff == -2)) {
+            int row = rowFromIndex(moverIndex);
+            int rookIndex = indexFrom(row, colDiff > 0 ? 7 : 0);
+            int newRookIndex = indexFrom(row, colDiff > 0 ? 5 : 3);
+            board[newRookIndex] = board[rookIndex];
+            board[rookIndex] = 0;
+        }
+        if (isPromotion) {
+            board[targetIndex] = movedPiece > DIVIDER ? DIVIDER + promotionType : promotionType;
+        }
+
+        // any move from or to a corner means that its original rook moved or was taken
+        if (moverIndex == indexFrom(0, 4)) { hasWhiteKingMoved = true; }
+        if (moverIndex == indexFrom(0, 0) || targetIndex == indexFrom(0, 0)) { hasWhiteLeftRookMoved = true; }
+        if (moverIndex == indexFrom(0, 7) || targetIndex == indexFrom(0, 7)) { hasWhiteRightRookMoved = true; }
+        if (moverIndex == indexFrom(7, 4)) { hasBlackKingMoved = true; }
+        if (moverIndex == indexFrom(7, 0) || targetIndex == indexFrom(7, 0)) { hasBlackLeftRookMoved = true; }
+        if (moverIndex == indexFrom(7, 7) || targetIndex == indexFrom(7, 7)) { hasBlackRightRookMoved = true; }
+
+        bool isPawnMovingTwoCels = isPawn && (targetIndex == moverIndex + 16 || moverIndex == targetIndex + 16);
+        enPassantIndex = isPawnMovingTwoCels ? (moverIndex + targetIndex) / 2 : NO_CELL;
+        totalMoves++;
+
+        // no earlier position can happen again after a pawn move or a taken piece
+        if (isPawn || isTaking) { positionHistory.clear(); }
+        positionHistory.add(getPositionKey());
+        return true;
+    }
+
+    const bool isKingInCheck(bool isWhiteTurn, list<int> b) {
+        list<int> positions = getPositions(isWhiteTurn, b);
+        list<int> enemyPositions = getPositions(!isWhiteTurn, b);
+        for i in 0..positions.size() {
+            int pos = positions[i];
+            int type = b[pos];
+            if ((!isWhiteTurn && type == DIVIDER + KING) || (isWhiteTurn && type == KING)) {
+                for j in 0..enemyPositions.size() {
+                    if (isPossibleToReachIncludingTaking(enemyPositions[j], pos, !isWhiteTurn, b)) { return true; }
+                }
+            }
+        }
+        return false;
+    }
+
+    // GAME_ONGOING while the side to move has a legal move and no draw rule applies
+    const int gameState() {
+        bool whiteTurn = totalMoves % 2 == 0;
+        list<int> positions = getPositions(whiteTurn, board);
+        for i in 0..positions.size() {
+            int position = positions[i];
+            list<int> possibleNewPositions = getPossibleNewPositions(position, whiteTurn, board);
+            bool isKing = board[position] == KING || board[position] == DIVIDER + KING;
+            for j in 0..possibleNewPositions.size() {
+                int possibleNewPosition = possibleNewPositions[j];
+                // castle: skipped, it is never the only legal move (the king could also move just 1 cell that way)
+                int colDiff = colFromIndex(possibleNewPosition) - colFromIndex(position);
+                if (isKing && (colDiff == 2 || colDiff == -2)) { continue; }
+                // every move is tried on a fresh copy of the board
+                list<int> newBoard = board.copy();
+                movePiece(newBoard, position, possibleNewPosition);
+                if (!isKingInCheck(whiteTurn, newBoard)) {
+                    return getDrawState();
+                }
+            }
+        }
+        // no legal move left: checkmate if the king is in check, stalemate if not
+        if (isKingInCheck(whiteTurn, board)) {
+            return whiteTurn ? WHITE_LOSE : WHITE_WIN;
+        }
+        return STALE_MATE;
+    }
+}
+
+// A move by the player in `seat` (the referee only lets the side to move act).
+session command ChessMove {
+    int moverIndex = 0;
+    int targetIndex = 0;
+    int promotionType = QUEEN;
+
+    bool execute(ChessMatch match, int seat, long timestamp, long sequence) {
+        if (match.isWhitePlaying() != (seat == 0)) { return false; }
+        return match.applyMove(moverIndex, targetIndex, promotionType);
+    }
+}
+
+// What the server stores for each player: its points. Its matches are kept by the framework (JoinSession and
+// ApplySessionAction commands), each match is given to sessionChanged after every move.
+player model ChessPlayer {
+    int totalPoints = 0;
+
+    void initialSetup() { }
+
+    const int getTotalPoints() { return totalPoints; }
+
+    // seat 0 plays white; returns false when the match is over (the framework then removes it from the player)
+    bool sessionChanged(ChessMatch match, int seat) {
+        int state = match.gameState();
+        if (state == GAME_ONGOING) { return true; }
+        bool isWhite = seat == 0;
+        if (state == WHITE_WIN) {
+            totalPoints += isWhite ? data().PointsForWin : data().PointsForLoss;
+        } else if (state == WHITE_LOSE) {
+            totalPoints += isWhite ? data().PointsForLoss : data().PointsForWin;
+        } else {
+            totalPoints += data().PointsForTie;
+        }
+        return false;
+    }
+}

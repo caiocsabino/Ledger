@@ -57,6 +57,21 @@ public:
     void ClearListeners() const;
 
 protected:
+    // For models loaded from JSON (generated code): the ledger header they were saved with.
+    void RestoreLedger(uint32_t modelID, uint64_t timestamp, uint64_t totalCommandsExecuted)
+    {
+        m_modelID = modelID;
+        m_timestamp = timestamp;
+        m_totalCommandsExecuted = totalCommandsExecuted;
+    }
+
+    // The canonical JSON of the ledger header, without the closing brace: generated models append their fields.
+    std::string LedgerJsonPrefix() const
+    {
+        return "{\"m_modelID\":" + std::to_string(m_modelID) + ",\"m_timestamp\":" + std::to_string(m_timestamp) +
+               ",\"m_totalCommandsExecuted\":" + std::to_string(m_totalCommandsExecuted);
+    }
+
     void NotifyClients(const std::string& notificationID, std::shared_ptr<const LedgerNotification> notification);
 
     mutable std::vector<LedgerNotificationListener*> m_listeners;

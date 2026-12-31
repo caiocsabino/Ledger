@@ -1,6 +1,9 @@
-"""Starts the server: builds the game binaries and data JSONs, then serves HTTP.
+"""Starts the server: builds the game workers and data JSONs, then serves HTTP.
 
-    python -m ledger_server --game-dir ../chess
+    python -m ledger_server --game-dir ../game_chess [--runtime cpp|java|python]
+
+The game folder is any game made of LRL rules (game_chess is a sample): the server only uses its generated code
+(<game>/generated/<runtime>, made by build_models.sh) and knows nothing else about it.
 
 Settings come from arguments or environment variables (Docker): see --help."""
 
@@ -40,14 +43,17 @@ def main():
     repo = os.path.abspath(os.path.join(here, "..", ".."))
     p = argparse.ArgumentParser(description="Ledger game server")
     p.add_argument("--repo-root", default=env("LEDGER_REPO_ROOT", repo))
-    p.add_argument("--game-dir", default=env("LEDGER_GAME_DIR", os.path.join(repo, "chess")))
+    p.add_argument("--game-dir", default=env("LEDGER_GAME_DIR", ""), help="the game to run (for example ../game_chess); required")
     p.add_argument("--build-dir", default=env("LEDGER_BUILD_DIR", os.path.join(repo, "build", "server")))
     p.add_argument("--db", default=env("LEDGER_DB", os.path.join(repo, "build", "server", "ledger.sqlite3")))
     p.add_argument("--redis-url", default=env("REDIS_URL", "redis://localhost:6379/0"))
     p.add_argument("--host", default=env("LEDGER_HOST", "0.0.0.0"))
     p.add_argument("--port", type=int, default=int(env("LEDGER_PORT", "8080")))
+    p.add_argument("--runtime", default=env("LEDGER_RUNTIME", "cpp"), choices=("cpp", "java", "python"),
+                   help="the language of the workers that run the game's rules (default cpp)")
     p.add_argument("--cxx", default=env("CXX", "c++"))
-    p.add_argument("--workers-per-binary", type=int, default=int(env("LEDGER_WORKERS_PER_BINARY", "2")))
+    p.add_argument("--workers-per-version", type=int, default=int(env("LEDGER_WORKERS_PER_VERSION", "2")),
+                   help="worker processes per logic + data version")
     p.add_argument("--new-player-logic", default=env("LEDGER_NEW_PLAYER_LOGIC", ""), help="default: the latest logic version")
     p.add_argument("--new-player-data", default=env("LEDGER_NEW_PLAYER_DATA", ""),
                    help='A/B weights such as "2026_12_28:50,2026_12_29:50" (default: the newest data)')
@@ -69,10 +75,12 @@ def main():
     p.add_argument("--dev-identities", default=env("LEDGER_DEV_IDENTITIES", ""),
                    help="1: the 'dev' provider (trusts the client) and email codes in the reply. TESTS ONLY")
     a = p.parse_args()
+    if not a.game_dir:
+        p.error("--game-dir (or LEDGER_GAME_DIR) is required: the folder of the game to run")
 
     os.makedirs(os.path.dirname(os.path.abspath(a.db)), exist_ok=True)
-    catalog = build(a.repo_root, a.game_dir, a.build_dir, cxx=a.cxx)
-    workers = WorkerPool(catalog, a.workers_per_binary)
+    catalog = build(a.repo_root, a.game_dir, a.build_dir, runtime=a.runtime, cxx=a.cxx)
+    workers = WorkerPool(catalog, a.workers_per_version)
     redis_client = redis.Redis.from_url(a.redis_url, decode_responses=True)
     redis_client.ping()
     identities = identity.from_settings(redis_client, a.apple_audiences, a.google_audiences, a.smtp_host, a.smtp_port,
@@ -84,7 +92,7 @@ def main():
 
     server = make_server(service, a.host, a.port, admin_token=a.admin_token or None)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
-    print(f"[server] listening on {a.host}:{a.port}, new players get logic {service.new_player_logic} "
+    print(f"[server] listening on {a.host}:{a.port}, {a.runtime} workers, new players get logic {service.new_player_logic} "
           f"and data {service.new_player_data}, admin routes {'on' if a.admin_token else 'off'}, "
           f"sign-in with {identities.names() or 'nothing'}", flush=True)
     try:

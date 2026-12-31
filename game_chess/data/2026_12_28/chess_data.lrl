@@ -1,0 +1,10 @@
+// Data version 2026_12_28: the values the chess rules read with data().
+module chess;
+
+data ChessData {
+    bool CastleAllowed = true;
+    bool PawnSkipFirstTileAllowed = true;
+    int PointsForWin = 3;
+    int PointsForTie = 1;
+    int PointsForLoss = 0;
+}

@@ -4,14 +4,14 @@
     game's own logic decides when a game ends), over a network that loses requests and replies; every other one
     plays on two devices (signed in with an identity), switching between them in the middle of games and often
     leaving unsynced commands behind on the device it leaves;
-  * cheaters: each tries one trick against a partner (made-up opponent moves, changed states, someone else's
-    token, replaying a finished match...) and must be caught, while the partner stays clean;
-  * races: the same sync sent 8 times at once, 8 moves posted for the same ply at once, 20 players asking for a
+  * cheaters: each tries one trick against a partner (made-up opponent actions, changed states, someone else's
+    token, replaying a finished session...) and must be caught, while the partner stays clean;
+  * races: the same sync sent 8 times at once, 8 actions posted for the same index at once, 20 players asking for a
     match at the same instant;
   * replays of random players while all of that is going on.
 
 At the end every player is replayed from its creation and must give the stored state, every honest player's
-points must agree with the server's match results, and no honest player may be flagged.
+points must agree with the results of the server's sessions, and no honest player may be flagged.
 
     LEDGER_TEST_URL=... LEDGER_TEST_ADMIN_TOKEN=... python test_stress.py
     STRESS_PAIRS=8 STRESS_GAMES=2 STRESS_LOSS=0.1 STRESS_SEED=1 STRESS_TIMEOUT=900   (defaults)
@@ -115,13 +115,14 @@ def second_device(client, game, seed):
 
 
 def rebuild_boards(client):
-    """python-chess boards for the device's own view of its matches (after a reload or a switch)."""
+    """python-chess boards for the device's own view of its sessions (after a reload or a switch)."""
     boards = {}
-    for match_id, match in client.ongoing().items():
+    for match_id in client.sessions():
         board = boards[match_id] = chess.Board()
-        for move in client.server_match(match_id)["moves"]:
-            if move["ply"] < match["plies"]:
-                board.push(to_chess(board, move))
+        applied = client.actions_applied(match_id)
+        for posted in client.server_session(match_id)["actionList"]:
+            if posted["index"] < applied:
+                board.push(to_chess(board, posted["action"]))
     return boards
 
 
@@ -141,14 +142,15 @@ def honest_player(client, seed, game=None):
                 stats.add("device switches with a reload")
             stats.add("device switches")
             boards = rebuild_boards(client)
-        if not requested and not client.ongoing():
+        if not requested and not client.sessions():
             status, reply = client.request_match()
             check(f"player {client.id}: matchmaking", status == 200, reply)
             requested = True
-        for match_id, move in client.catch_up():
-            boards.setdefault(match_id, chess.Board()).push(to_chess(boards.setdefault(match_id, chess.Board()), move))
+        for match_id, posted in client.catch_up():
+            board = boards.setdefault(match_id, chess.Board())
+            board.push(to_chess(board, posted["action"]))
             busy = True
-        for match_id, match in client.ongoing().items():
+        for match_id in client.sessions():
             board = boards.setdefault(match_id, chess.Board())
             if not client.my_turn(match_id):
                 continue
@@ -163,7 +165,7 @@ def honest_player(client, seed, game=None):
                 raise RuntimeError("move refused")
             board.push(m)
             busy = True
-        done = len(client.started) - len(client.ongoing())
+        done = len(client.joined) - len(client.sessions())
         if done > finished:
             finished, requested = done, False
             stats.add("games finished (per player)")
@@ -187,7 +189,7 @@ def v2_pair(game, seed, cheater_honest=False):
         p.request_match()
         q.request_match()
     p.catch_up(), q.catch_up()
-    match_id = next(iter(p.ongoing()))
+    match_id = next(iter(p.sessions()))
     check("cheat pair: p plays white", p.is_white(match_id))
     return p, q, match_id
 
@@ -199,39 +201,38 @@ def caught(admin, client, status, reply, trick):
 
 
 def cheat(kind, game, admin, seed):
-    p, q, match_id = v2_pair(game, seed, cheater_honest=kind in ("illegal move", "stolen token"))
+    p, q, match_id = v2_pair(game, seed, cheater_honest=kind in ("illegal action", "stolen token"))
     if kind == "tampered state":
         p.move(match_id, 12, 20)
         state = p.model
-        state["m_totalPoints"] += 50
+        state["totalPoints"] += 50
         caught(admin, p, *p.sync(json.dumps(state, separators=(",", ":"))), kind)
-    elif kind == "made-up opponent move":
+    elif kind == "made-up opponent action":
         p.move(match_id, 12, 20)
-        p.issue("ApplyMoveToMatchCommand", m_matchUID=match_id, m_ply=1, m_whiteTurn=False, m_moverIndex=53, m_targetIndex=45, m_promotionType=5)
+        p.issue("ApplySessionAction", m_sessionID=match_id, m_seat=1, m_action=p.chess_move(match_id, 53, 45))
         caught(admin, p, *p.sync(), kind)
-    elif kind == "changed opponent move":
+    elif kind == "changed opponent action":
         p.move(match_id, 12, 20)
         q.catch_up()
         q.move(match_id, 53, 45)
-        p.issue("ApplyMoveToMatchCommand", m_matchUID=match_id, m_ply=1, m_whiteTurn=False, m_moverIndex=52, m_targetIndex=44, m_promotionType=5)
+        p.issue("ApplySessionAction", m_sessionID=match_id, m_seat=1, m_action=p.chess_move(match_id, 52, 44))
         caught(admin, p, *p.sync(), kind)
-    elif kind == "finished match started again":
+    elif kind == "finished session joined again":
         for i, (frm, to) in enumerate(KING_CAPTURE_GAME):
             mover, other = (p, q) if i % 2 == 0 else (q, p)
             mover.move(match_id, frm, to)
             other.catch_up()
         must_sync(p, "the real game")
-        p.issue("PlayerInitiateMatchCommand", m_matchUID=match_id, m_enemyUID=q.id, m_whiteStarterUID=p.id)
+        p.issue("JoinSession", m_sessionID=match_id, m_players=[p.id, q.id])
         for i, (frm, to) in enumerate(KING_CAPTURE_GAME):  # and win it again
-            p.issue("ApplyMoveToMatchCommand", m_matchUID=match_id, m_ply=i, m_whiteTurn=i % 2 == 0, m_moverIndex=frm,
-                    m_targetIndex=to, m_promotionType=5)
+            p.issue("ApplySessionAction", m_sessionID=match_id, m_seat=i % 2, m_action=p.chess_move(match_id, frm, to))
         caught(admin, p, *p.sync(), kind)
-    elif kind == "made-up match":
-        p.issue("PlayerInitiateMatchCommand", m_matchUID=10 ** 9 + seed, m_enemyUID=q.id, m_whiteStarterUID=p.id)
+    elif kind == "made-up session":
+        p.issue("JoinSession", m_sessionID=10 ** 9 + seed, m_players=[p.id, q.id])
         caught(admin, p, *p.sync(), kind)
-    elif kind == "other players' match":
+    elif kind == "other players' session":
         r = new_client(game, seed + 2, honest=False)
-        r.issue("PlayerInitiateMatchCommand", m_matchUID=match_id, m_enemyUID=q.id, m_whiteStarterUID=r.id)
+        r.issue("JoinSession", m_sessionID=match_id, m_players=[r.id, q.id])
         caught(admin, r, *r.sync(), kind)
     elif kind == "command for another player":
         p.issue("SelectDataAndVersion", m_data="2026_12_29", m_version="2.0.0")
@@ -243,10 +244,10 @@ def cheat(kind, game, admin, seed):
             except Lost:
                 continue
         caught(admin, p, status, reply, kind)
-    elif kind == "illegal move":
-        status, reply = p.post_move(match_id, {"ply": 0, "whiteTurn": True, "moverIndex": 0, "targetIndex": 40, "promotionType": 5})
-        check("cheat 'illegal move' is refused", status == 422, reply)
-        check("the opponent never sees it", q.server_match(match_id)["moves"] == [])
+    elif kind == "illegal action":
+        status, reply = p.post_action(match_id, p.chess_move(match_id, 0, 40))
+        check("cheat 'illegal action' is refused", status == 422, reply)
+        check("the opponent never sees it", q.server_session(match_id)["actionList"] == [])
     elif kind == "stolen token":
         q.issue("SelectDataAndVersion", m_data="2026_12_29", m_version="2.0.0")
         status, reply = q.api.call("POST", f"/players/{p.id}/sync", {"commands": q.pending, "state": q.state}, q.token, lossy=False)
@@ -258,8 +259,8 @@ def cheat(kind, game, admin, seed):
     check(f"partner of '{kind}' is not flagged", not admin.player(q.id)["flagged"])
 
 
-CHEATS = ["tampered state", "made-up opponent move", "changed opponent move", "finished match started again",
-          "made-up match", "other players' match", "command for another player", "illegal move", "stolen token"]
+CHEATS = ["tampered state", "made-up opponent action", "changed opponent action", "finished session joined again",
+          "made-up session", "other players' session", "command for another player", "illegal action", "stolen token"]
 
 
 # ---- races ----
@@ -288,25 +289,21 @@ def race_duplicate_sync(game, admin):
 def race_same_ply(game, admin):
     p, q, match_id = v2_pair(game, 910, cheater_honest=True)
     moves = [(8, 16), (9, 17), (10, 18), (11, 19), (12, 20), (13, 21), (14, 22), (15, 23)]  # 8 different legal pawn moves
+    actions = [p.chess_move(match_id, frm, to) for frm, to in moves]  # all for index 0
     barrier = threading.Barrier(8)
 
-    def post(move):
+    def post(action):
         barrier.wait()
-        return p.api.call("POST", f"/players/{p.id}/matches/{match_id}/moves",
-                          {"ply": 0, "whiteTurn": True, "moverIndex": move[0], "targetIndex": move[1], "promotionType": 5}, p.token,
-                          lossy=False)
+        return p.api.call("POST", f"/players/{p.id}/multiplayer/{match_id}/actions", {"action": action}, p.token, lossy=False)
 
     with ThreadPoolExecutor(8) as pool:
-        replies = list(pool.map(post, moves))
-    accepted = [(m, r) for m, (s, r) in zip(moves, replies) if s == 200]
-    check("8 different moves for one ply at once: exactly one is accepted", len(accepted) == 1, replies)
-    check("the others are told the ply is taken", sum(s == 409 and r["status"] == "wrong_ply" for s, r in replies) == 7, replies)
-    stored = q.server_match(match_id)["moves"]
-    check("the server's match has only the accepted move", len(stored) == 1 and (stored[0]["moverIndex"], stored[0]["targetIndex"])
-          == accepted[0][0], stored)
-    winner = accepted[0][0]
-    p.issue("ApplyMoveToMatchCommand", m_matchUID=match_id, m_ply=0, m_whiteTurn=True, m_moverIndex=winner[0], m_targetIndex=winner[1],
-            m_promotionType=5)
+        replies = list(pool.map(post, actions))
+    accepted = [(a, r) for a, (s, r) in zip(actions, replies) if s == 200]
+    check("8 different actions for one index at once: exactly one is accepted", len(accepted) == 1, replies)
+    check("the others are told the index is taken", sum(s == 409 and r["status"] == "wrong_index" for s, r in replies) == 7, replies)
+    stored = q.server_session(match_id)["actionList"]
+    check("the server's session has only the accepted action", len(stored) == 1 and stored[0]["action"] == accepted[0][0], stored)
+    p.issue("ApplySessionAction", m_sessionID=match_id, m_seat=0, m_action=stored[0]["action"])
     q.catch_up()
     must_sync(p, "after the race"), must_sync(q, "after the race")
 
@@ -324,10 +321,10 @@ def race_matchmaking(game, admin, n=20):
 
     with ThreadPoolExecutor(n) as pool:
         list(pool.map(ask, players))
-    matches = {c.id: c.server_matches() for c in players}
-    check(f"{n} players asking at once: every one is in exactly one match",
-          all(len(m) == 1 for m in matches.values()), {k: len(v) for k, v in matches.items()})
-    check(f"{n // 2} matches, each with two of them", len({m[0]["matchId"] for m in matches.values() if m}) == n // 2)
+    sessions = {c.id: c.server_sessions() for c in players}
+    check(f"{n} players asking at once: every one is in exactly one session",
+          all(len(m) == 1 for m in sessions.values()), {k: len(v) for k, v in sessions.items()})
+    check(f"{n // 2} sessions, each with two of them", len({m[0]["sessionId"] for m in sessions.values() if m}) == n // 2)
 
 
 def replays_under_load(admin, stop):
@@ -387,14 +384,14 @@ def main():
         check(f"honest player {c.id} is not flagged", not info["flagged"], info["flagReason"])
         check(f"honest player {c.id}: server state is the client's", info["state"] == c.state)
         expected = 0
-        for m in c.server_matches():
-            check(f"match {m['matchId']} is finished on the server", m["result"] != "ongoing", m)
-            outcome = "tie" if m["result"] == "draw" else "win" if (m["result"] == "white") == (m["whiteStarterUID"] == c.id) else "loss"
+        for m in c.server_sessions():
+            check(f"session {m['sessionId']} is finished on the server", m["result"] != "ongoing", m)
+            outcome = "tie" if m["result"] == "draw" else "win" if (m["result"] == "white") == (m["seat"] == 0) else "loss"
             expected += POINTS["2026_12_28"][outcome]
-            results[m["matchId"]] = m["result"]
-            plies += m["plies"] if m["whiteStarterUID"] == c.id else 0
-        check(f"honest player {c.id}: points agree with the server's results", c.model["m_totalPoints"] == expected,
-              (c.model["m_totalPoints"], expected))
+            results[m["sessionId"]] = m["result"]
+            plies += m["actions"] if m["seat"] == 0 else 0
+        check(f"honest player {c.id}: points agree with the server's results", c.model["totalPoints"] == expected,
+              (c.model["totalPoints"], expected))
 
     def final_replay(c):
         replay = admin.replay(c.id)

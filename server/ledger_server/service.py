@@ -1,5 +1,6 @@
 """What the server does, without HTTP: create players, sign in from any device, verify and replay syncs, matchmaking
-and refereeing matches, and the admin tools (replay, recovery)."""
+and refereeing multiplayer sessions, and the admin tools (replay, recovery). Nothing here knows the game: its rules
+are in the workers (generated from the game's LRL), and game.py checks the framework's session commands."""
 
 import hashlib
 import json
@@ -14,7 +15,7 @@ from .workers import BinaryError
 
 MAX_COMMANDS_PER_SYNC = 10000
 MAX_LABEL = 64
-REPLAY_CHUNK = 5000          # commands per binary request when replaying a whole history
+REPLAY_CHUNK = 5000          # commands per worker request when replaying a whole history
 NO_TIME_LIMIT = 2 ** 64 - 2  # a replay accepts the timestamps the syncs already accepted
 
 
@@ -35,12 +36,12 @@ class GameService:
         self.max_clock_skew = max_clock_skew
         for data in self.new_player_data:
             if not catalog.has(self.new_player_logic, data):
-                raise RuntimeError(f"no binary for new players: logic {self.new_player_logic} + data {data}")
+                raise RuntimeError(f"no worker for new players: logic {self.new_player_logic} + data {data}")
 
     def versions(self):
         return {"logicVersions": self.catalog.logic_versions, "dataVersions": self.catalog.data_versions,
                 "latestLogicVersion": self.catalog.latest_logic,
-                "binaries": sorted(f"{l}/{d}" for l, d in self.catalog.binaries)}
+                "runtime": self.catalog.runtime, "workers": sorted(f"{l}/{d}" for l, d in self.catalog.workers)}
 
     def data(self, data_version):
         if data_version not in self.catalog.data_versions:
@@ -185,10 +186,10 @@ class GameService:
         self.cache.drop_inbox_cursor(session_id)
         return {"status": "revoked", "count": 1}
 
-    # ---- running commands through the binaries ----
+    # ---- running commands through the workers ----
 
     def _run(self, state, logic, data, commands, max_timestamp):
-        """Applies the commands in order, moving to the next binary after every SelectDataAndVersion.
+        """Applies the commands in order, moving to the next worker after every SelectDataAndVersion.
 
         Returns (state, logic, data, executed commands, error or None). The state is where the commands stopped.
         Raises ServiceError when a command switches to a version this server cannot run (not the player's fault)."""
@@ -204,7 +205,7 @@ class GameService:
             remaining = remaining[reply["applied"]:]
             target = reply.get("switchTo")
             if target:
-                # SelectDataAndVersion: the state is saved by this binary, the next one continues the rest
+                # SelectDataAndVersion: the state is saved by this worker, the next one continues the rest
                 new_logic, new_data = target["version"], target["data"]
                 if not self.catalog.has(new_logic, new_data):
                     raise ServiceError(409, {"status": "unknown_version", "logicVersion": new_logic, "dataVersion": new_data})
@@ -251,7 +252,7 @@ class GameService:
             state, logic, data, executed, reason = self._run(
                 player["state"], player["logic_version"], player["data_version"], commands, int(time.time()) + self.max_clock_skew)
 
-            # commands with facts from outside the player must match the server's records (matches, posted moves)
+            # commands with facts from outside the player must match the server's records (sessions, posted actions)
             checks = game.CommandChecks(self.storage, player_id)
             for command in executed if reason is None else []:
                 problem = checks.check(command)
@@ -282,7 +283,7 @@ class GameService:
     def replay(self, player_id):
         """Rebuilds the player from its creation with every stored command and compares it with the stored state.
 
-        Changes nothing. It fails if a binary or data version the player used is gone, or if an old version's
+        Changes nothing. It fails if a worker or data version the player used is gone, or if an old version's
         logic or data changed after it was published: published versions must never change."""
         started = time.time()
         try:
@@ -402,9 +403,14 @@ class GameService:
         return f"{player['logic_version']}/{player['data_version']}"
 
     def request_match(self, player_id, request_id=None):
-        """Pairs players on the same logic and data version as the server has them (sync a version switch first).
-        With a request id, a resent request (its reply was lost) is not queued again."""
+        """Groups players on the same logic and data version as the server has them (sync a version switch first)
+        into a multiplayer session with as many players as the game's referee has seats. The seats follow the queue
+        order. With a request id, a resent request (its reply was lost) is not queued again."""
         player = self._active_player(player_id)
+        logic, data = player["logic_version"], player["data_version"]
+        seats = self.catalog.seats(logic, data)
+        if seats < 1:
+            raise ServiceError(404, {"error": f"logic {logic} has no multiplayer sessions"})
         if request_id is not None:
             if not isinstance(request_id, str) or not 0 < len(request_id) <= 64:
                 raise ServiceError(400, {"error": "requestId must be a short string"})
@@ -412,77 +418,84 @@ class GameService:
                 return {"status": "already_requested"}
         queue = self._queue(player)
         self.cache.enqueue(player_id, queue)
-        pair = self.cache.pop_pair(queue)
-        if pair is None:
+        players = self.cache.pop_group(queue, seats)
+        if players is None:
             return {"status": "waiting"}
-        white, black = pair
-        logic, data = player["logic_version"], player["data_version"]
-        match_id = self.storage.create_match(white, black, logic, data)
-        for me, enemy in ((white, black), (black, white)):
-            self.cache.push(me, {"type": "match", "matchId": match_id, "enemyUID": enemy, "whiteStarterUID": white,
-                                 "logicVersion": logic, "dataVersion": data})
-        self.log(f"[match] {match_id} on {queue}: {white} (white) vs {black}")
-        return {"status": "matched", "matchId": match_id} if player_id in pair else {"status": "waiting"}
+        session_id = self.storage.create_mp_session(players, logic, data)
+        for seat, member in enumerate(players):
+            self.cache.push(member, {"type": "session", "sessionId": session_id, "players": players, "seat": seat,
+                                     "logicVersion": logic, "dataVersion": data})
+        self.log(f"[session] {session_id} on {queue}: {players}")
+        return {"status": "matched", "sessionId": session_id, "players": players} if player_id in players else {"status": "waiting"}
 
     def cancel_match_request(self, player_id):
         self.cache.dequeue(player_id, self._queue(self._player(player_id)))
         return {"status": "cancelled"}
 
-    # ---- matches: the server's copy is the truth, clients can always catch up from it ----
+    # ---- multiplayer sessions: the server's copy is the truth, clients can always catch up from it ----
 
     @staticmethod
-    def _match_info(match, player_id):
-        white = match["white_id"] == player_id
-        return {"matchId": match["id"], "whiteStarterUID": match["white_id"], "blackUID": match["black_id"],
-                "enemyUID": match["black_id"] if white else match["white_id"], "logicVersion": match["logic_version"],
-                "dataVersion": match["data_version"], "plies": match["plies"], "result": match["result"],
-                "joined": bool(match["white_joined"] if white else match["black_joined"])}
+    def _session_info(session, player_id):
+        seat = session["players"].index(player_id)
+        return {"sessionId": session["id"], "players": session["players"], "seat": seat, "logicVersion": session["logic_version"],
+                "dataVersion": session["data_version"], "actions": session["actions"], "result": session["result"],
+                "joined": session["joined"][seat]}
 
-    def _player_match(self, player_id, match_id):
-        match = self.storage.get_match(match_id)
-        if match is None or player_id not in (match["white_id"], match["black_id"]):
-            raise ServiceError(404, {"error": "unknown match"})
-        return match
+    def _player_session(self, player_id, session_id):
+        session = self.storage.get_mp_session(session_id)
+        if session is None or player_id not in session["players"]:
+            raise ServiceError(404, {"error": "unknown session"})
+        return session
 
-    def matches(self, player_id):
+    def multiplayer_sessions(self, player_id):
         self._player(player_id)
-        return {"matches": [self._match_info(m, player_id) for m in self.storage.player_matches(player_id)]}
+        return {"sessions": [self._session_info(s, player_id) for s in self.storage.player_mp_sessions(player_id)]}
 
-    def match(self, player_id, match_id, from_ply=0):
-        match = self._player_match(player_id, match_id)
-        return {**self._match_info(match, player_id), "moves": self.storage.match_moves(match_id, from_ply)}
+    def multiplayer_session(self, player_id, session_id, from_index=0):
+        session = self._player_session(player_id, session_id)
+        return {**self._session_info(session, player_id), "actionList": self.storage.mp_actions(session_id, from_index)}
 
-    def send_move(self, player_id, match_id, body):
-        """Checks the move with the server's copy of the match, stores it, then sends it to the opponent."""
+    def post_action(self, player_id, session_id, body):
+        """Checks an action (a session command with its header: m_modelID = the session, m_sequenceNumber = its index,
+        m_timestamp) with the server's copy of the session and the game's referee, stores it, then tells every player
+        of the session. The player applies it with an ApplySessionAction command (before posting it, or after)."""
         self._active_player(player_id)
-        match = self._player_match(player_id, match_id)
-        move, ply = game.parse_move(body), body.get("ply") if isinstance(body, dict) else None
-        if move is None or type(ply) is not int:
-            raise ServiceError(400, {"error": "expected ply, whiteTurn, moverIndex, targetIndex and promotionType"})
-        if match["result"] != "ongoing":
-            raise ServiceError(409, {"status": "match_finished", "result": match["result"]})
-        if ply != match["plies"]:
-            raise ServiceError(409, {"status": "wrong_ply", "plies": match["plies"]})
-        # a player only sends its own moves, on its own turn (even plies are white's)
-        white = player_id == match["white_id"]
-        if move["whiteTurn"] != white or (ply % 2 == 0) != white:
-            raise ServiceError(403, {"error": "not your turn"})
+        session = self._player_session(player_id, session_id)
+        action = body.get("action") if isinstance(body, dict) else None
+        if not isinstance(action, dict) or type(action.get("m_sequenceNumber")) is not int or type(action.get("m_timestamp")) is not int:
+            raise ServiceError(400, {"error": "expected {\"action\": a session command with m_modelID, m_timestamp, m_sequenceNumber, m_commandID}"})
+        if action.get("m_modelID") != session_id:
+            raise ServiceError(400, {"error": "the action's m_modelID must be the session id"})
+        if session["result"] != "ongoing":
+            raise ServiceError(409, {"status": "session_finished", "result": session["result"]})
+        index = action["m_sequenceNumber"]
+        if index != session["actions"]:
+            raise ServiceError(409, {"status": "wrong_index", "actions": session["actions"]})
+        timestamp = action["m_timestamp"]
+        if timestamp < session["last_action_ts"] or timestamp > int(time.time()) + self.max_clock_skew:
+            raise ServiceError(422, {"status": "bad_timestamp", "lastActionTimestamp": session["last_action_ts"]})
 
-        timestamp = max(int(time.time()), match["last_move_ts"])
-        command = game.referee_command(match_id, ply, timestamp, move)
-        reply = self.workers.match_move(match["logic_version"], match["data_version"], match["state"], match_id, command, timestamp)
+        seat = session["players"].index(player_id)
+        reply = self.workers.session_action(session["logic_version"], session["data_version"], session["state"], session_id, seat, action)
         if not reply.get("ok"):
+            if str(reply.get("error", "")).startswith("invalid action"):
+                raise ServiceError(400, {"status": "invalid_action", "reason": reply["error"]})
             raise BinaryError(reply.get("error"))
         if not reply["executed"]:
-            raise ServiceError(422, {"status": "illegal_move"})
-        if not self.storage.add_match_move(match_id, ply, player_id, move, timestamp, reply["match"], reply["result"]):
-            raise ServiceError(409, {"status": "wrong_ply", "plies": self.storage.get_match(match_id)["plies"]})
+            reason = reply.get("reason")
+            if reason == "finished":
+                raise ServiceError(409, {"status": "session_finished", "result": reply["result"]})
+            if reason == "not_allowed":
+                raise ServiceError(403, {"status": "not_allowed", "reason": "the referee does not let this seat act now"})
+            raise ServiceError(422, {"status": "illegal_action"})
+        if not self.storage.add_mp_action(session_id, index, seat, player_id, reply["action"], timestamp, reply["session"], reply["result"]):
+            raise ServiceError(409, {"status": "wrong_index", "actions": self.storage.get_mp_session(session_id)["actions"]})
 
-        enemy = match["black_id"] if white else match["white_id"]
-        self.cache.push(enemy, {"type": "move", "matchId": match_id, "ply": ply, "from": player_id, **move})
+        for member in session["players"]:
+            self.cache.push(member, {"type": "action", "sessionId": session_id, "index": index, "seat": seat})
         if reply["result"] != "ongoing":
-            self.log(f"[match] {match_id} finished: {reply['result']}")
-        return {"status": "accepted", "ply": ply, "result": reply["result"]}
+            self.log(f"[session] {session_id} finished: {reply['result']}")
+        return {"status": "accepted", "index": index, "seat": seat, "result": reply["result"], "action": json.loads(reply["action"])}
 
     def inbox(self, player_id, session_id, wait_s, after=None):
         """Every device of the player reads every message (one cursor per session)."""
