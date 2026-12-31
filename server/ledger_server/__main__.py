@@ -52,6 +52,8 @@ def main():
                    help='A/B weights such as "2026_12_28:50,2026_12_29:50" (default: the newest data)')
     p.add_argument("--max-clock-skew", type=int, default=int(env("LEDGER_MAX_CLOCK_SKEW", "300")),
                    help="seconds a command timestamp may be ahead of the server clock")
+    p.add_argument("--admin-token", default=env("LEDGER_ADMIN_TOKEN", ""),
+                   help="enables the /admin routes (replay) for this bearer token")
     a = p.parse_args()
 
     os.makedirs(os.path.dirname(os.path.abspath(a.db)), exist_ok=True)
@@ -63,10 +65,10 @@ def main():
                           new_player_logic=a.new_player_logic or None, new_player_data=parse_weights(a.new_player_data),
                           max_clock_skew=a.max_clock_skew)
 
-    server = make_server(service, a.host, a.port)
+    server = make_server(service, a.host, a.port, admin_token=a.admin_token or None)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     print(f"[server] listening on {a.host}:{a.port}, new players get logic {service.new_player_logic} "
-          f"and data {service.new_player_data}", flush=True)
+          f"and data {service.new_player_data}, admin routes {'on' if a.admin_token else 'off'}", flush=True)
     try:
         server.serve_forever()
     finally:

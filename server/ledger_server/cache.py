@@ -7,6 +7,8 @@ import time
 import uuid
 from contextlib import contextmanager
 
+import redis
+
 
 class LockTimeout(Exception):
     pass
@@ -67,14 +69,29 @@ class Cache:
         self.redis.zrem(self._key("matchmaking", queue), str(player_id))
 
     def pop_pair(self, queue):
-        """The two oldest requests as (white, black), or None while fewer than two players wait."""
+        """The two oldest requests as (white, black), or None while fewer than two players wait.
+
+        Atomic: a player leaves the queue only inside a pair, so the last request of two always sees both
+        (popping one at a time and putting it back could leave two players waiting next to each other)."""
         key = self._key("matchmaking", queue)
-        popped = self.redis.zpopmin(key, 2)
-        if len(popped) < 2:
-            if popped:
-                self.redis.zadd(key, {popped[0][0]: popped[0][1]}, nx=True)
-            return None
-        return int(popped[0][0]), int(popped[1][0])
+        with self.redis.pipeline() as pipe:
+            while True:
+                try:
+                    pipe.watch(key)
+                    oldest = pipe.zrange(key, 0, 1)
+                    if len(oldest) < 2:
+                        pipe.unwatch()
+                        return None
+                    pipe.multi()
+                    pipe.zrem(key, *oldest)
+                    pipe.execute()
+                    return int(oldest[0]), int(oldest[1])
+                except redis.WatchError:
+                    continue
+
+    def first_request(self, player_id, request_id, ttl_s=24 * 3600):
+        """True the first time this request id is seen: a request resent after a lost reply is done only once."""
+        return bool(self.redis.set(self._key("request", player_id, request_id), "1", nx=True, ex=ttl_s))
 
     # ---- messages for the clients (kept until they read them) ----
 

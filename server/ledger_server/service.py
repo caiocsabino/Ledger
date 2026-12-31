@@ -1,4 +1,4 @@
-"""What the server does, without HTTP: create players, verify syncs, matchmaking and move relay."""
+"""What the server does, without HTTP: create players, verify and replay syncs, matchmaking and refereeing matches."""
 
 import hashlib
 import json
@@ -11,6 +11,8 @@ from .storage import sequence_of
 from .workers import BinaryError
 
 MAX_COMMANDS_PER_SYNC = 10000
+REPLAY_CHUNK = 5000          # commands per binary request when replaying a whole history
+NO_TIME_LIMIT = 2 ** 64 - 2  # a replay accepts the timestamps the syncs already accepted
 
 
 class ServiceError(Exception):
@@ -83,11 +85,42 @@ class GameService:
         """What the client should switch to with a SelectDataAndVersion command, when it differs from now."""
         return {"availableLogicVersion": self.catalog.latest_logic, "availableDataVersion": player["assigned_data_version"]}
 
+    # ---- running commands through the binaries ----
+
+    def _run(self, state, logic, data, commands, max_timestamp):
+        """Applies the commands in order, moving to the next binary after every SelectDataAndVersion.
+
+        Returns (state, logic, data, executed commands, error or None). The state is where the commands stopped.
+        Raises ServiceError when a command switches to a version this server cannot run (not the player's fault)."""
+        executed, remaining = [], commands
+        while True:
+            if not self.catalog.has(logic, data):
+                raise ServiceError(503, {"error": f"logic {logic} with data {data} is not available"})
+            reply = self.workers.simulate(logic, data, state, remaining[:REPLAY_CHUNK], max_timestamp)
+            state = reply.get("playerModel") or state
+            if not reply.get("ok"):
+                return state, logic, data, executed, reply.get("error", "simulation failed")
+            executed += [c for c, ok in zip(remaining, reply["executed"]) if ok]
+            remaining = remaining[reply["applied"]:]
+            target = reply.get("switchTo")
+            if target:
+                # SelectDataAndVersion: the state is saved by this binary, the next one continues the rest
+                new_logic, new_data = target["version"], target["data"]
+                if not self.catalog.has(new_logic, new_data):
+                    raise ServiceError(409, {"status": "unknown_version", "logicVersion": new_logic, "dataVersion": new_data})
+                if version_key(new_logic) < version_key(logic):
+                    raise ServiceError(409, {"status": "logic_downgrade", "logicVersion": new_logic})
+                logic, data = new_logic, new_data
+            if not remaining:
+                return state, logic, data, executed, None
+
     # ---- syncs ----
 
     def sync(self, player_id, commands, client_state):
         if not isinstance(commands, list) or not isinstance(client_state, str):
             raise ServiceError(400, {"error": "expected {\"commands\": [...], \"state\": \"<player model json>\"}"})
+        if not commands:
+            raise ServiceError(400, {"error": "no commands"})
         if len(commands) > MAX_COMMANDS_PER_SYNC:
             raise ServiceError(413, {"error": f"at most {MAX_COMMANDS_PER_SYNC} commands per sync"})
         for i, command in enumerate(commands):
@@ -101,34 +134,12 @@ class GameService:
 
             # commands must continue exactly where the stored state stopped (a resend or a gap is not a desync)
             seq = player["seq"]
-            expected = list(range(seq, seq + len(commands)))
-            if [c["m_sequenceNumber"] for c in commands] != expected:
+            if [c["m_sequenceNumber"] for c in commands] != list(range(seq, seq + len(commands))):
                 raise ServiceError(409, {"status": "out_of_order", "serverSequence": seq})
 
-            state, logic, data = player["state"], player["logic_version"], player["data_version"]
-            remaining, reason, executed = commands, None, []
-            max_timestamp = int(time.time()) + self.max_clock_skew
-
-            while True:
-                if not self.catalog.has(logic, data):
-                    raise ServiceError(503, {"error": f"logic {logic} with data {data} is not available"})
-                reply = self.workers.simulate(logic, data, state, remaining, max_timestamp)
-                state = reply.get("playerModel", state)
-                if not reply.get("ok"):
-                    reason = reply.get("error", "simulation failed")
-                    break
-                executed += [c for c, ok in zip(remaining, reply["executed"]) if ok]
-                remaining = remaining[reply["applied"]:]
-                target = reply.get("switchTo")
-                if not target:
-                    break
-                # SelectDataAndVersion: the state is saved by this binary, the next one continues the rest
-                new_logic, new_data = target["version"], target["data"]
-                if not self.catalog.has(new_logic, new_data):
-                    raise ServiceError(409, {"status": "unknown_version", "logicVersion": new_logic, "dataVersion": new_data})
-                if version_key(new_logic) < version_key(logic):
-                    raise ServiceError(409, {"status": "logic_downgrade", "logicVersion": new_logic})
-                logic, data = new_logic, new_data
+            # only the new commands are simulated, from the last verified state
+            state, logic, data, executed, reason = self._run(
+                player["state"], player["logic_version"], player["data_version"], commands, int(time.time()) + self.max_clock_skew)
 
             # commands with facts from outside the player must match the server's records (matches, posted moves)
             checks = game.CommandChecks(self.storage, player_id)
@@ -144,20 +155,60 @@ class GameService:
             if reason is None and state != client_state:
                 reason = "state mismatch"
 
+            self.cache.drop_player(player_id)
             if reason is not None:
-                self.cache.drop_player(player_id)
-                self.storage.flag_desync(player_id, reason, commands, client_state, state)
+                self.storage.flag_desync(player_id, seq, reason, commands, client_state, state)
                 self.log(f"[sync] player {player_id} flagged: {reason}")
                 raise ServiceError(409, {"status": "desync", "reason": reason})
 
-            self.cache.drop_player(player_id)
-            if not self.storage.commit_sync(player_id, seq, logic, data, state, commands, client_state, checks.joined):
+            if not self.storage.commit_sync(player_id, seq, logic, data, state, commands, checks.joined):
                 raise ServiceError(409, {"status": "out_of_order", "serverSequence": self.storage.get_player(player_id)["seq"]})
             player.update(state=state, logic_version=logic, data_version=data, seq=sequence_of(state))
             self.cache.set_player(player)
             return {"status": "ok", "sequence": player["seq"], "logicVersion": logic, "dataVersion": data, **self._available(player)}
 
-    # ---- matchmaking and moves ----
+    # ---- replay (admin) ----
+
+    def replay(self, player_id):
+        """Rebuilds the player from its creation with every stored command and compares it with the stored state.
+
+        Changes nothing. It fails if a binary or data version the player used is gone, or if an old version's
+        logic or data changed after it was published: published versions must never change."""
+        started = time.time()
+        try:
+            player, commands = self.storage.history(player_id)
+        except ValueError as e:  # a gap or a damaged batch in the stored commands
+            return {"playerId": player_id, "status": "failed", "reason": str(e)}
+        if player is None:
+            raise ServiceError(404, {"error": "unknown player"})
+        logic, data = player["created_logic_version"], player["created_data_version"]
+        report = {"playerId": player_id, "commands": len(commands), "createdLogicVersion": logic, "createdDataVersion": data,
+                  "storedSequence": player["seq"], "flagged": bool(player["flagged"])}
+
+        reply = self.workers.new_player(logic, data, player_id)
+        if not reply.get("ok"):
+            return {**report, "status": "failed", "reason": f"creating the player: {reply.get('error')}"}
+        try:
+            state, logic, data, _, error = self._run(reply["playerModel"], logic, data, commands, NO_TIME_LIMIT)
+        except ServiceError as e:
+            return {**report, "status": "failed", "reason": e.body}
+        report.update(logicVersion=logic, dataVersion=data, durationMs=int((time.time() - started) * 1000))
+        if error is not None:
+            return {**report, "status": "failed", "reason": error}
+        if (state, logic, data) != (player["state"], player["logic_version"], player["data_version"]):
+            return {**report, "status": "mismatch", "reason": "the replayed state differs from the stored state"}
+        return {**report, "status": "ok", "sequence": sequence_of(state)}
+
+    def admin_player(self, player_id):
+        player = self.storage.get_player(player_id)
+        if player is None:
+            raise ServiceError(404, {"error": "unknown player"})
+        return {"playerId": player_id, "flagged": bool(player["flagged"]), "flagReason": player["flag_reason"],
+                "sequence": player["seq"], "logicVersion": player["logic_version"], "dataVersion": player["data_version"],
+                "createdLogicVersion": player["created_logic_version"], "createdDataVersion": player["created_data_version"],
+                "state": player["state"], "storage": self.storage.storage_stats(player_id)}
+
+    # ---- matchmaking ----
 
     def _active_player(self, player_id):
         player = self._player(player_id)
@@ -169,9 +220,15 @@ class GameService:
     def _queue(player):
         return f"{player['logic_version']}/{player['data_version']}"
 
-    def request_match(self, player_id):
-        """Pairs players on the same logic and data version as the server has them (sync a version switch first)."""
+    def request_match(self, player_id, request_id=None):
+        """Pairs players on the same logic and data version as the server has them (sync a version switch first).
+        With a request id, a resent request (its reply was lost) is not queued again."""
         player = self._active_player(player_id)
+        if request_id is not None:
+            if not isinstance(request_id, str) or not 0 < len(request_id) <= 64:
+                raise ServiceError(400, {"error": "requestId must be a short string"})
+            if not self.cache.first_request(player_id, request_id):
+                return {"status": "already_requested"}
         queue = self._queue(player)
         self.cache.enqueue(player_id, queue)
         pair = self.cache.pop_pair(queue)
@@ -190,12 +247,34 @@ class GameService:
         self.cache.dequeue(player_id, self._queue(self._player(player_id)))
         return {"status": "cancelled"}
 
-    def send_move(self, player_id, match_id, body):
-        """Checks the move with the server's copy of the match, stores it, then sends it to the opponent."""
-        self._active_player(player_id)
+    # ---- matches: the server's copy is the truth, clients can always catch up from it ----
+
+    @staticmethod
+    def _match_info(match, player_id):
+        white = match["white_id"] == player_id
+        return {"matchId": match["id"], "whiteStarterUID": match["white_id"], "blackUID": match["black_id"],
+                "enemyUID": match["black_id"] if white else match["white_id"], "logicVersion": match["logic_version"],
+                "dataVersion": match["data_version"], "plies": match["plies"], "result": match["result"],
+                "joined": bool(match["white_joined"] if white else match["black_joined"])}
+
+    def _player_match(self, player_id, match_id):
         match = self.storage.get_match(match_id)
         if match is None or player_id not in (match["white_id"], match["black_id"]):
             raise ServiceError(404, {"error": "unknown match"})
+        return match
+
+    def matches(self, player_id):
+        self._player(player_id)
+        return {"matches": [self._match_info(m, player_id) for m in self.storage.player_matches(player_id)]}
+
+    def match(self, player_id, match_id, from_ply=0):
+        match = self._player_match(player_id, match_id)
+        return {**self._match_info(match, player_id), "moves": self.storage.match_moves(match_id, from_ply)}
+
+    def send_move(self, player_id, match_id, body):
+        """Checks the move with the server's copy of the match, stores it, then sends it to the opponent."""
+        self._active_player(player_id)
+        match = self._player_match(player_id, match_id)
         move, ply = game.parse_move(body), body.get("ply") if isinstance(body, dict) else None
         if move is None or type(ply) is not int:
             raise ServiceError(400, {"error": "expected ply, whiteTurn, moverIndex, targetIndex and promotionType"})

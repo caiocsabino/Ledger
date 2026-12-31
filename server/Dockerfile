@@ -32,6 +32,6 @@ ENV LEDGER_REPO_ROOT=/app \
 WORKDIR /app/server
 VOLUME /data
 EXPOSE 8080
-HEALTHCHECK --interval=30s --timeout=5s --start-period=300s \
+HEALTHCHECK --interval=30s --timeout=5s --start-period=300s --start-interval=2s \
   CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=4)"
 CMD ["python", "-m", "ledger_server"]

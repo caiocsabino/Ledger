@@ -31,6 +31,8 @@ Settings (environment variables in `docker-compose.yml`, or `python -m ledger_se
 | `LEDGER_NEW_PLAYER_LOGIC` | latest logic | logic version for new players |
 | `LEDGER_WORKERS_PER_BINARY` | 2 | processes per binary (requests to one process run one at a time) |
 | `LEDGER_MAX_CLOCK_SKEW` | 300 | seconds a command timestamp may be ahead of the server clock |
+| `LEDGER_ADMIN_TOKEN` | empty | bearer token for the `/admin` routes (replay); empty turns them off |
+| `LEDGER_HTTP_PORT` | 8080 | port on the host (compose only) |
 
 Without Docker: `pip install -r requirements.txt`, start Redis, then `python -m ledger_server` from this folder.
 
@@ -59,9 +61,34 @@ the compose file).
 | `POST /players/<id>/sync` | `{"commands": [...], "state": "<player model JSON text>"}` |
 | `POST`/`DELETE /players/<id>/matchmaking` | join / leave the queue |
 | `GET /players/<id>/inbox?wait=20` | `match` and `move` messages (long poll) |
+| `GET /players/<id>/matches` | the player's matches: players, versions, plies, result, `joined` |
+| `GET /players/<id>/matches/<match>?from=N` | a match and its moves from ply N |
 | `POST /players/<id>/matches/<match>/moves` | `{"ply", "whiteTurn", "moverIndex", "targetIndex", "promotionType"}` |
+| `GET /admin/players/<id>` | admin: stored player, flag, command storage sizes |
+| `POST /admin/players/<id>/replay` | admin: rebuild the player from its creation, compare with the stored state |
 
-Calls on `/players/<id>/...` need `Authorization: Bearer <token>` (the token from `POST /players`).
+Calls on `/players/<id>/...` need `Authorization: Bearer <token>` (the token from `POST /players`), calls on
+`/admin/...` the admin token.
+
+### Lost requests and replies
+
+Every call can be resent safely. A client recovers like this (`tests/ledger_client.py` does it):
+
+* sync: a resend after a lost reply gets `409 out_of_order` with `serverSequence`: drop the commands below it
+  and send the rest (or nothing, if the server has them all);
+* move: a resend gets `409 wrong_ply` (or `match_finished` if that move ended the game): the move at that ply in
+  `GET .../matches/<match>?from=<ply>` says if it was ours;
+* matchmaking: send `{"requestId": "<unique>"}` and resend the same id: it is queued once (`already_requested`);
+* inbox: messages are only a wake-up. Matches and moves are always read again from `GET .../matches`.
+
+### Replay
+
+`POST /admin/players/<id>/replay` creates the player again with the binary of its created versions, applies
+every stored command in order (following each `SelectDataAndVersion`), and compares the result with the stored
+state, byte for byte. It changes nothing and can run while the player syncs (it reads one consistent snapshot).
+`status` is `ok`, `mismatch` (the commands give another state) or `failed` (a command failed to load or apply,
+commands are missing, or a version the player used is gone). It only proves the stored data is consistent:
+a changed command that ends in the same state is not noticed. Old binaries and data must stay as published.
 
 Sync replies: `200 ok`; `409 out_of_order` with `serverSequence` (a resend or a gap: resend from there, not a
 desync); `409 desync` (the player is now flagged); `403 flagged`; `409 unknown_version` / `logic_downgrade`
@@ -105,8 +132,9 @@ A game provides `logic/player.h` with a `PlayerModel` (derived from `LedgerPlaye
 
 ## Storage
 
-* SQLite (`storage.py`) is the source of truth: `players` (state text, its hash, versions, flag), `commands`
-  (every accepted command), `syncs` (every batch; desyncs keep the client's and the server's state), `matches`
+* SQLite (`storage.py`) is the source of truth: `players` (state text, its hash, versions, flag),
+  `command_batches` (every accepted command, kept forever: one zlib-compressed JSON array per accepted sync,
+  about 9x smaller), `syncs` (every batch; a desync keeps the commands and both states, compressed), `matches`
   (players, versions, the server's copy of the match, result) and `match_moves` (every accepted move by ply).
   The schema changed when match moves were added: an older database file must be deleted.
   A sync is stored only if the player's sequence number is still the one it started from.
@@ -116,9 +144,24 @@ A game provides `logic/player.h` with a `PlayerModel` (derived from `LedgerPlaye
 ## Test
 
 ```
-pip install fakeredis redis && python tests/test_e2e.py
-docker compose run --rm -e TEST_REDIS_URL=redis://redis:6379/15 server python tests/test_e2e.py   # real Redis
+server/tests/run_tests.sh            # Docker: builds and starts the full server (project ledger-test, port 18080)
+server/tests/run_tests.sh server     # or: stress
 ```
 
-Two clients play a checkmate on logic 1.0.0, then switch to 2.0.0 and the new data inside one sync batch and
-win by taking the king; a resent batch, an unknown version, a tampered state and an invalid command are checked.
+The tests run against the real stack (the image, SQLite, Redis) started with its own empty volumes, deleted
+afterwards (`LEDGER_TEST_KEEP=1` keeps it). The test clients simulate locally like a game, with the binaries
+built on this machine (python3 and a C++17 compiler are needed), so they also check that the binaries
+built here and in the container give the same states.
+
+* `test_server.py`: every rule one step at a time, the cheats, replays, and the database changed inside the
+  container (a changed state, a changed command, missing commands) to check that the replay notices. It also
+  plays `testSample/opera_game.json`.
+* `testSample/opera_game.json`: two players from creation to the end of a full game (Morphy's Opera Game:
+  captures, a queenside castle, checkmate), with every command, the initial and final states. It is checked
+  offline (the logic must still produce exactly those states) and through the server with the server's ids.
+  `make_test_sample.py` makes it again.
+* `test_stress.py`: at once, pairs from matchmaking playing whole random games over a network losing requests and
+  replies, cheaters (each caught, their partners not), the same sync sent 8 times at once, 8 moves for one ply
+  at once, 20 players asking for a match at the same instant, and replays during the load. At the end every
+  player is replayed, and every honest player's points must agree with the server's results.
+  `STRESS_PAIRS=20 STRESS_GAMES=3 STRESS_LOSS=0.25 server/tests/run_tests.sh stress` for more.

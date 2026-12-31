@@ -1,12 +1,14 @@
 """Player storage on SQLite. Swap this class for a PostgreSQL one with the same methods when needed.
 
-The player state is kept as the exact text the game binary produced, so it can be compared byte for byte."""
+The player state is kept as the exact text the game binary produced, so it can be compared byte for byte.
+Commands are kept forever (a player can be replayed from its creation), compressed: one zlib blob per accepted sync."""
 
 import hashlib
 import json
 import sqlite3
 import threading
 import time
+import zlib
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS players (
@@ -25,12 +27,15 @@ CREATE TABLE IF NOT EXISTS players (
     created_at            REAL NOT NULL,
     updated_at            REAL NOT NULL
 );
-CREATE TABLE IF NOT EXISTS commands (
+-- the commands of one accepted sync, in order: sequence numbers first_seq .. first_seq + count - 1
+CREATE TABLE IF NOT EXISTS command_batches (
     player_id INTEGER NOT NULL,
-    seq       INTEGER NOT NULL,
-    command   TEXT NOT NULL,
+    first_seq INTEGER NOT NULL,
+    count     INTEGER NOT NULL,
     sync_id   INTEGER NOT NULL,
-    PRIMARY KEY (player_id, seq)
+    raw_bytes INTEGER NOT NULL,               -- size of the JSON before compression
+    commands  BLOB NOT NULL,                  -- zlib of the JSON array, as the client sent it
+    PRIMARY KEY (player_id, first_seq)
 );
 CREATE TABLE IF NOT EXISTS syncs (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -38,9 +43,9 @@ CREATE TABLE IF NOT EXISTS syncs (
     received_at  REAL NOT NULL,
     status       TEXT NOT NULL,               -- accepted | desync
     reason       TEXT,
-    commands     TEXT NOT NULL,
-    client_state TEXT,
-    server_state TEXT
+    first_seq    INTEGER NOT NULL,
+    count        INTEGER NOT NULL,
+    evidence     BLOB                         -- desyncs only: zlib of {"commands", "clientState", "serverState"}
 );
 CREATE INDEX IF NOT EXISTS syncs_player ON syncs (player_id, id);
 -- the server's own copy of every match: moves are checked with it before the opponent receives them
@@ -81,6 +86,15 @@ def sha256(text):
 
 def sequence_of(state):
     return int(json.loads(state)["m_totalCommandsExecuted"])
+
+
+def pack(value):
+    text = json.dumps(value, separators=(",", ":")).encode()
+    return len(text), zlib.compress(text, 9)
+
+
+def unpack(blob):
+    return json.loads(zlib.decompress(blob))
 
 
 class Storage:
@@ -132,10 +146,11 @@ class Storage:
 
     # ---- syncs ----
 
-    def commit_sync(self, player_id, expected_seq, logic, data, state, commands, client_state, joined_matches=()):
+    def commit_sync(self, player_id, expected_seq, logic, data, state, commands, joined_matches=()):
         """Stores the verified state and its commands, and marks the matches the player started.
         False if another sync changed the player first."""
         now = time.time()
+        raw_bytes, blob = pack(commands)
         with self._db() as db:
             cur = db.execute(
                 "UPDATE players SET logic_version=?, data_version=?, state=?, state_hash=?, seq=?, updated_at=?"
@@ -144,27 +159,53 @@ class Storage:
             if cur.rowcount != 1:
                 db.rollback()
                 return False
-            sync_id = db.execute(
-                "INSERT INTO syncs (player_id, received_at, status, commands, client_state, server_state)"
-                " VALUES (?, ?, 'accepted', ?, NULL, NULL)", (player_id, now, json.dumps(commands))).lastrowid
-            db.executemany("INSERT INTO commands (player_id, seq, command, sync_id) VALUES (?, ?, ?, ?)",
-                           [(player_id, c["m_sequenceNumber"], json.dumps(c, separators=(",", ":")), sync_id) for c in commands])
+            sync_id = db.execute("INSERT INTO syncs (player_id, received_at, status, first_seq, count) VALUES (?, ?, 'accepted', ?, ?)",
+                                 (player_id, now, expected_seq, len(commands))).lastrowid
+            db.execute("INSERT INTO command_batches (player_id, first_seq, count, sync_id, raw_bytes, commands) VALUES (?, ?, ?, ?, ?, ?)",
+                       (player_id, expected_seq, len(commands), sync_id, raw_bytes, blob))
             for match_id in joined_matches:
                 db.execute("UPDATE matches SET white_joined = white_joined OR white_id=?, black_joined = black_joined OR black_id=?"
                            " WHERE id=?", (player_id, player_id, match_id))
             return True
 
-    def flag_desync(self, player_id, reason, commands, client_state, server_state):
-        """Flags the player and keeps everything needed to replay the case later."""
+    def flag_desync(self, player_id, first_seq, reason, commands, client_state, server_state):
+        """Flags the player and keeps everything needed to look at the case later."""
         now = time.time()
+        _, evidence = pack({"commands": commands, "clientState": client_state, "serverState": server_state})
         with self._db() as db:
             db.execute("UPDATE players SET flagged=1, flag_reason=?, updated_at=? WHERE id=?", (reason, now, player_id))
-            db.execute(
-                "INSERT INTO syncs (player_id, received_at, status, reason, commands, client_state, server_state)"
-                " VALUES (?, ?, 'desync', ?, ?, ?, ?)", (player_id, now, reason, json.dumps(commands), client_state, server_state))
+            db.execute("INSERT INTO syncs (player_id, received_at, status, reason, first_seq, count, evidence)"
+                       " VALUES (?, ?, 'desync', ?, ?, ?, ?)", (player_id, now, reason, first_seq, len(commands), evidence))
 
-    def command_count(self, player_id):
-        return self._db().conn.execute("SELECT COUNT(*) FROM commands WHERE player_id=?", (player_id,)).fetchone()[0]
+    def history(self, player_id):
+        """The player and all its accepted commands, read in one transaction (a sync cannot land in between)."""
+        db = self._db().conn
+        db.execute("BEGIN")
+        try:
+            row = db.execute(f"SELECT {', '.join(PLAYER_COLUMNS)} FROM players WHERE id=? AND state != ''", (player_id,)).fetchone()
+            batches = db.execute("SELECT first_seq, count, commands FROM command_batches WHERE player_id=? ORDER BY first_seq",
+                                 (player_id,)).fetchall()
+        finally:
+            db.execute("COMMIT")
+        if row is None:
+            return None, None
+        commands = []
+        for batch in batches:
+            if batch["first_seq"] != len(commands):
+                raise ValueError(f"player {player_id}: commands from {len(commands)} to {batch['first_seq']} are missing")
+            decoded = unpack(batch["commands"])
+            if len(decoded) != batch["count"]:
+                raise ValueError(f"player {player_id}: batch at {batch['first_seq']} is damaged")
+            commands += decoded
+        return dict(row), commands
+
+    def storage_stats(self, player_id):
+        row = self._db().conn.execute(
+            "SELECT COUNT(*) AS batches, COALESCE(SUM(count), 0) AS commands, COALESCE(SUM(raw_bytes), 0) AS raw_bytes,"
+            " COALESCE(SUM(LENGTH(commands)), 0) AS stored_bytes FROM command_batches WHERE player_id=?", (player_id,)).fetchone()
+        syncs = self._db().conn.execute(
+            "SELECT status, COUNT(*) AS n FROM syncs WHERE player_id=? GROUP BY status", (player_id,)).fetchall()
+        return {**dict(row), "syncs": {r["status"]: r["n"] for r in syncs}}
 
     # ---- matches ----
 
@@ -190,6 +231,16 @@ class Storage:
             db.execute("INSERT INTO match_moves (match_id, ply, player_id, move, created_at) VALUES (?, ?, ?, ?, ?)",
                        (match_id, ply, player_id, json.dumps(move), time.time()))
             return True
+
+    def player_matches(self, player_id):
+        rows = self._db().conn.execute(f"SELECT {', '.join(MATCH_COLUMNS)} FROM matches WHERE white_id=? OR black_id=? ORDER BY id",
+                                       (player_id, player_id)).fetchall()
+        return [dict(r) for r in rows]
+
+    def match_moves(self, match_id, from_ply=0):
+        rows = self._db().conn.execute("SELECT ply, move FROM match_moves WHERE match_id=? AND ply>=? ORDER BY ply",
+                                       (match_id, from_ply)).fetchall()
+        return [{"ply": r["ply"], **json.loads(r["move"])} for r in rows]
 
     def get_match_move(self, match_id, ply):
         if type(ply) is not int:

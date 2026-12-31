@@ -1,0 +1,2 @@
+# test client only (the server's own requirements are in ../requirements.txt)
+chess>=1.10
