@@ -98,6 +98,9 @@ class WorkerPool:
     def simulate(self, logic, data, player_model, commands, max_timestamp):
         return self.request(logic, data, {"playerModel": player_model, "commands": commands, "maxTimestamp": max_timestamp})
 
+    def match_move(self, logic, data, match_state, match_id, command, timestamp):
+        return self.request(logic, data, {"match": match_state, "matchId": match_id, "command": command, "timestamp": timestamp})
+
     def stop(self):
         with self.lock:
             for q in self.pools.values():

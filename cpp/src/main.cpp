@@ -11,6 +11,10 @@
 //     --socket PATH                                serve requests on a unix socket, one JSON line each:
 //         {"newPlayerId": 7}
 //         {"playerModel": "<json text>", "commands": [...], "maxTimestamp": 123}
+//         {"match": "<json text>" or "" for a new match, "matchId": 3, "command": {...}, "timestamp": 123}
+//
+// A "match" request applies one move to the server's own copy of a match (see MatchReferee in player.h):
+// the reply says if it executed, the new match JSON and the result ("ongoing", "white", "black" or "draw").
 //
 // Simulation stops after a SelectDataAndVersion command: the reply's "switchTo" tells the server which binary
 // continues with the remaining commands.
@@ -25,6 +29,7 @@
 #include <fstream>
 #include <map>
 #include <sstream>
+#include <vector>
 
 #if !defined(LOGIC_VERSION) || !defined(DATA_VERSION)
 #error "build with -DLOGIC_VERSION=\"...\" -DDATA_VERSION=\"...\""
@@ -58,6 +63,7 @@ struct Result
     bool ok = true;
     std::string error;
     uint32_t applied = 0;
+    std::vector<bool> executed;  // per applied command: did it execute (false: it failed and changed nothing)
     Json switchTo;            // {"data": ..., "version": ...} when a SelectDataAndVersion stopped the simulation
     std::string playerModel;  // the player model JSON, exactly as serialized
 
@@ -67,6 +73,9 @@ struct Result
         reply.emplace_back("ok", ledger::Bool(ok));
         if (!ok) reply.emplace_back("error", ledger::Str(error));
         reply.emplace_back("applied", ledger::Uint(applied));
+        Json::Array executedJson;
+        for (bool e : executed) executedJson.push_back(ledger::Bool(e));
+        reply.emplace_back("executed", Json::array(std::move(executedJson)));
         reply.emplace_back("switchTo", switchTo);
         if (withPlayerModel) reply.emplace_back("playerModel", ledger::Str(playerModel));
         return Json::object(std::move(reply));
@@ -134,6 +143,7 @@ static Result simulate(const std::string& playerModelJson, const Json& commands,
             break;
         }
         result.applied++;
+        result.executed.push_back(issued == LedgerManager::IssueResult::Executed);
 
         auto select = std::dynamic_pointer_cast<SelectDataAndVersionCommand>(command);
         if (select != nullptr && issued == LedgerManager::IssueResult::Executed)
@@ -155,6 +165,36 @@ static Result simulate(const std::string& playerModelJson, const Json& commands,
     return result;
 }
 
+static Json applyMatchMove(const std::string& matchJson, uint32_t matchID, const Json& commandJson, uint64_t timestamp)
+{
+    auto reply = [](bool ok, const std::string& error, bool executed, const std::string& match, const std::string& result)
+    {
+        Json::Object out;
+        out.emplace_back("ok", ledger::Bool(ok));
+        if (!ok) out.emplace_back("error", ledger::Str(error));
+        out.emplace_back("executed", ledger::Bool(executed));
+        out.emplace_back("match", ledger::Str(match));
+        out.emplace_back("result", ledger::Str(result));
+        return Json::object(std::move(out));
+    };
+
+    auto match = std::make_shared<MatchReferee::Model>();
+    std::string error;
+    if (matchJson.empty()) match->SetModelID(matchID);
+    else if (!cpp2json::try_from_json(matchJson, *match, &error)) return reply(false, "invalid match: " + error, false, "", "");
+    if (match->GetModelID() != matchID) return reply(false, "match id mismatch", false, "", "");
+    MatchReferee::SetData(*match, *g_data);
+
+    auto command = std::make_shared<MatchReferee::MoveCommand>();
+    if (!ledger::LoadStrict(ledger::Dump(commandJson), *command, &error)) return reply(false, "invalid command: " + error, false, "", "");
+
+    LedgerManager manager;
+    manager.InitializeWithModel(match);
+    bool executed = manager.IssueCommand(command, timestamp);
+
+    return reply(true, "", executed, match->ToJson(), MatchReferee::Result(*match));
+}
+
 // ---- requests from the server (socket) ----
 
 static std::string handleRequest(const std::string& line)
@@ -163,6 +203,20 @@ static std::string handleRequest(const std::string& line)
     try { request = cpp2json::parse(line); }
     catch (const std::exception& e) { return ledger::Dump(failure(std::string("invalid request: ") + e.what()).toJson(false)); }
     if (!request.isObject()) return ledger::Dump(failure("request must be an object").toJson(false));
+
+    if (request.find("match") != nullptr)
+    {
+        std::string matchJson;
+        uint32_t matchID = 0;
+        uint64_t timestamp = 0;
+        const Json* command = request.find("command");
+        if (!ledger::ReadString(request, "match", matchJson, 64 * 1024 * 1024) || !ledger::ReadUint32(request, "matchId", matchID) ||
+            !ledger::ReadUint64(request, "timestamp", timestamp) || command == nullptr)
+        {
+            return ledger::Dump(failure("a match request needs match, matchId, command and timestamp").toJson(false));
+        }
+        return ledger::Dump(applyMatchMove(matchJson, matchID, *command, timestamp));
+    }
 
     uint32_t playerID = 0;
     if (request.find("newPlayerId") != nullptr)

@@ -5,6 +5,7 @@ import json
 import secrets
 import time
 
+from . import game
 from .builder import version_key
 from .storage import sequence_of
 from .workers import BinaryError
@@ -105,7 +106,7 @@ class GameService:
                 raise ServiceError(409, {"status": "out_of_order", "serverSequence": seq})
 
             state, logic, data = player["state"], player["logic_version"], player["data_version"]
-            remaining, reason = commands, None
+            remaining, reason, executed = commands, None, []
             max_timestamp = int(time.time()) + self.max_clock_skew
 
             while True:
@@ -116,6 +117,7 @@ class GameService:
                 if not reply.get("ok"):
                     reason = reply.get("error", "simulation failed")
                     break
+                executed += [c for c, ok in zip(remaining, reply["executed"]) if ok]
                 remaining = remaining[reply["applied"]:]
                 target = reply.get("switchTo")
                 if not target:
@@ -128,6 +130,17 @@ class GameService:
                     raise ServiceError(409, {"status": "logic_downgrade", "logicVersion": new_logic})
                 logic, data = new_logic, new_data
 
+            # commands with facts from outside the player must match the server's records (matches, posted moves)
+            checks = game.CommandChecks(self.storage, player_id)
+            for command in executed if reason is None else []:
+                problem = checks.check(command)
+                if problem is None:
+                    continue
+                status, reason = problem
+                if status != "desync":
+                    raise ServiceError(409, {"status": status, "reason": reason})
+                break
+
             if reason is None and state != client_state:
                 reason = "state mismatch"
 
@@ -138,7 +151,7 @@ class GameService:
                 raise ServiceError(409, {"status": "desync", "reason": reason})
 
             self.cache.drop_player(player_id)
-            if not self.storage.commit_sync(player_id, seq, logic, data, state, commands, client_state):
+            if not self.storage.commit_sync(player_id, seq, logic, data, state, commands, client_state, checks.joined):
                 raise ServiceError(409, {"status": "out_of_order", "serverSequence": self.storage.get_player(player_id)["seq"]})
             player.update(state=state, logic_version=logic, data_version=data, seq=sequence_of(state))
             self.cache.set_player(player)
@@ -146,36 +159,70 @@ class GameService:
 
     # ---- matchmaking and moves ----
 
+    def _active_player(self, player_id):
+        player = self._player(player_id)
+        if player["flagged"]:
+            raise ServiceError(403, {"status": "flagged", "reason": player["flag_reason"]})
+        return player
+
+    @staticmethod
+    def _queue(player):
+        return f"{player['logic_version']}/{player['data_version']}"
+
     def request_match(self, player_id):
-        self._player(player_id)
-        self.cache.enqueue(player_id)
-        pair = self.cache.pop_pair()
+        """Pairs players on the same logic and data version as the server has them (sync a version switch first)."""
+        player = self._active_player(player_id)
+        queue = self._queue(player)
+        self.cache.enqueue(player_id, queue)
+        pair = self.cache.pop_pair(queue)
         if pair is None:
             return {"status": "waiting"}
         white, black = pair
-        match_id = self.storage.create_match(white, black)
+        logic, data = player["logic_version"], player["data_version"]
+        match_id = self.storage.create_match(white, black, logic, data)
         for me, enemy in ((white, black), (black, white)):
-            self.cache.push(me, {"type": "match", "matchId": match_id, "enemyUID": enemy, "whiteStarterUID": white})
-        self.log(f"[match] {match_id}: {white} (white) vs {black}")
+            self.cache.push(me, {"type": "match", "matchId": match_id, "enemyUID": enemy, "whiteStarterUID": white,
+                                 "logicVersion": logic, "dataVersion": data})
+        self.log(f"[match] {match_id} on {queue}: {white} (white) vs {black}")
         return {"status": "matched", "matchId": match_id} if player_id in pair else {"status": "waiting"}
 
     def cancel_match_request(self, player_id):
-        self.cache.dequeue(player_id)
+        self.cache.dequeue(player_id, self._queue(self._player(player_id)))
         return {"status": "cancelled"}
 
-    def send_move(self, player_id, match_id, move):
+    def send_move(self, player_id, match_id, body):
+        """Checks the move with the server's copy of the match, stores it, then sends it to the opponent."""
+        self._active_player(player_id)
         match = self.storage.get_match(match_id)
         if match is None or player_id not in (match["white_id"], match["black_id"]):
             raise ServiceError(404, {"error": "unknown match"})
-        fields = {"whiteTurn": bool, "moverIndex": int, "targetIndex": int, "promotionType": int}
-        if not isinstance(move, dict) or any(type(move.get(k)) is not t for k, t in fields.items()):
-            raise ServiceError(400, {"error": "expected whiteTurn, moverIndex, targetIndex and promotionType"})
-        # a player only sends its own moves
-        if move["whiteTurn"] != (player_id == match["white_id"]):
-            raise ServiceError(403, {"error": "not your color"})
-        enemy = match["black_id"] if player_id == match["white_id"] else match["white_id"]
-        self.cache.push(enemy, {"type": "move", "matchId": match_id, "from": player_id, **{k: move[k] for k in fields}})
-        return {"status": "sent"}
+        move, ply = game.parse_move(body), body.get("ply") if isinstance(body, dict) else None
+        if move is None or type(ply) is not int:
+            raise ServiceError(400, {"error": "expected ply, whiteTurn, moverIndex, targetIndex and promotionType"})
+        if match["result"] != "ongoing":
+            raise ServiceError(409, {"status": "match_finished", "result": match["result"]})
+        if ply != match["plies"]:
+            raise ServiceError(409, {"status": "wrong_ply", "plies": match["plies"]})
+        # a player only sends its own moves, on its own turn (even plies are white's)
+        white = player_id == match["white_id"]
+        if move["whiteTurn"] != white or (ply % 2 == 0) != white:
+            raise ServiceError(403, {"error": "not your turn"})
+
+        timestamp = max(int(time.time()), match["last_move_ts"])
+        command = game.referee_command(match_id, ply, timestamp, move)
+        reply = self.workers.match_move(match["logic_version"], match["data_version"], match["state"], match_id, command, timestamp)
+        if not reply.get("ok"):
+            raise BinaryError(reply.get("error"))
+        if not reply["executed"]:
+            raise ServiceError(422, {"status": "illegal_move"})
+        if not self.storage.add_match_move(match_id, ply, player_id, move, timestamp, reply["match"], reply["result"]):
+            raise ServiceError(409, {"status": "wrong_ply", "plies": self.storage.get_match(match_id)["plies"]})
+
+        enemy = match["black_id"] if white else match["white_id"]
+        self.cache.push(enemy, {"type": "move", "matchId": match_id, "ply": ply, "from": player_id, **move})
+        if reply["result"] != "ongoing":
+            self.log(f"[match] {match_id} finished: {reply['result']}")
+        return {"status": "accepted", "ply": ply, "result": reply["result"]}
 
     def inbox(self, player_id, wait_s):
         return {"messages": self.cache.pop_all(player_id, wait_s)}

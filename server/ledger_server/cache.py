@@ -57,17 +57,18 @@ class Cache:
     def drop_player(self, player_id):
         self.redis.delete(self._key("player", player_id))
 
-    # ---- matchmaking: oldest request first, the first one plays white ----
+    # ---- matchmaking: one queue per logic + data version, oldest request first, the first one plays white ----
+    # (both players of a match must run the same rules, or their copies of the match would differ)
 
-    def enqueue(self, player_id):
-        self.redis.zadd(self._key("matchmaking"), {str(player_id): time.time()}, nx=True)
+    def enqueue(self, player_id, queue):
+        self.redis.zadd(self._key("matchmaking", queue), {str(player_id): time.time()}, nx=True)
 
-    def dequeue(self, player_id):
-        self.redis.zrem(self._key("matchmaking"), str(player_id))
+    def dequeue(self, player_id, queue):
+        self.redis.zrem(self._key("matchmaking", queue), str(player_id))
 
-    def pop_pair(self):
+    def pop_pair(self, queue):
         """The two oldest requests as (white, black), or None while fewer than two players wait."""
-        key = self._key("matchmaking")
+        key = self._key("matchmaking", queue)
         popped = self.redis.zpopmin(key, 2)
         if len(popped) < 2:
             if popped:

@@ -10,7 +10,8 @@
     POST   /players/<id>/matchmaking                  join the queue (the first one in plays white)
     DELETE /players/<id>/matchmaking                  leave the queue
     GET    /players/<id>/inbox?wait=20                match and move messages (waits up to `wait` seconds)
-    POST   /players/<id>/matches/<match id>/moves     {"whiteTurn", "moverIndex", "targetIndex", "promotionType"}
+    POST   /players/<id>/matches/<match id>/moves     {"ply", "whiteTurn", "moverIndex", "targetIndex", "promotionType"}
+                                                      checked with the server's copy of the match, then sent to the opponent
 """
 
 import json

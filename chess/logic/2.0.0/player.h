@@ -17,9 +17,10 @@ struct PlayerMatch
 {
 	uint32_t enemyUID = 0;
 	uint32_t whiteStarterUID = 0;
+	uint32_t plies = 0; // moves applied so far, the next move must have this ply
 	std::shared_ptr<ChessModel> chess = nullptr;
 
-	CPP2JSON_FIELDS(enemyUID, whiteStarterUID, chess)
+	CPP2JSON_FIELDS(enemyUID, whiteStarterUID, plies, chess)
 };
 
 class PlayerModel : public LedgerPlayerModel
@@ -72,11 +73,13 @@ public:
 		return true;
 	}
 
-	// moves of both players are applied here: the enemy's moves arrive through the server
-	bool applyMove(uint32_t matchUID, bool whiteTurn, uint32_t moverIndex, uint32_t targetIndex, uint32_t promotionType, uint64_t timestamp)
+	// moves of both players are applied here: the enemy's moves arrive through the server.
+	// ply is the move's position in the match (0 = white's first move), the server checks it against its own copy
+	bool applyMove(uint32_t matchUID, uint32_t ply, bool whiteTurn, uint32_t moverIndex, uint32_t targetIndex, uint32_t promotionType, uint64_t timestamp)
 	{
 		auto it = m_ongoingMatches.find(matchUID);
 		if (it == m_ongoingMatches.end()) return false;
+		if (ply != it->second.plies) return false;
 
 		auto chess = it->second.chess;
 
@@ -85,6 +88,8 @@ public:
 
 		auto command = std::make_shared<ChessMoveCommand>(matchUID, whiteTurn, moverIndex, targetIndex, promotionType);
 		if (!matchManager.IssueCommand(command, timestamp)) return false;
+
+		it->second.plies++;
 
 		ChessModel::GameState gameState = ChessModel::GAME_ONGOING;
 
@@ -162,13 +167,14 @@ public:
 
 	// used when loading the command from json
 	ApplyMoveToMatchCommand()
-		: ApplyMoveToMatchCommand(0, 0, true, 0, 0)
+		: ApplyMoveToMatchCommand(0, 0, 0, true, 0, 0)
 	{
 	}
 
-	ApplyMoveToMatchCommand(uint32_t modelID, uint32_t matchUID, bool whiteTurn, uint32_t moverIndex, uint32_t targetIndex, uint32_t promotionType = ChessModel::QUEEN)
+	ApplyMoveToMatchCommand(uint32_t modelID, uint32_t matchUID, uint32_t ply, bool whiteTurn, uint32_t moverIndex, uint32_t targetIndex, uint32_t promotionType = ChessModel::QUEEN)
 		: LedgerCommand(modelID, COMMAND_ID)
 		, m_matchUID(matchUID)
+		, m_ply(ply)
 		, m_whiteTurn(whiteTurn)
 		, m_moverIndex(moverIndex)
 		, m_targetIndex(targetIndex)
@@ -180,17 +186,18 @@ public:
 
 private:
 	CPP2JSON_BASES(LedgerCommand)
-	CPP2JSON_FIELDS(m_matchUID, m_whiteTurn, m_moverIndex, m_targetIndex, m_promotionType)
+	CPP2JSON_FIELDS(m_matchUID, m_ply, m_whiteTurn, m_moverIndex, m_targetIndex, m_promotionType)
 
 	bool Execute(std::shared_ptr<LedgerModel> model, uint64_t timestamp, int64_t sequenceNumber) override
 	{
 		auto playerModel = std::dynamic_pointer_cast<PlayerModel>(model);
 		if (playerModel == nullptr) return false;
 
-		return playerModel->applyMove(m_matchUID, m_whiteTurn, m_moverIndex, m_targetIndex, m_promotionType, timestamp);
+		return playerModel->applyMove(m_matchUID, m_ply, m_whiteTurn, m_moverIndex, m_targetIndex, m_promotionType, timestamp);
 	}
 
 	uint32_t m_matchUID;
+	uint32_t m_ply;
 	bool m_whiteTurn;
 	uint32_t m_moverIndex;
 	uint32_t m_targetIndex;
@@ -198,3 +205,28 @@ private:
 };
 
 LEDGER_REGISTER_COMMAND(ApplyMoveToMatchCommand)
+
+// The server keeps its own copy of every match and applies each posted move to it before the enemy receives it.
+// main.cpp only needs these to do that ("match" socket requests).
+struct MatchReferee
+{
+	using Model = ChessModel;
+	using MoveCommand = ChessMoveCommand;
+
+	static void SetData(Model& match, const ChessData& data)
+	{
+		match.SetData(std::make_unique<ChessData>(data));
+	}
+
+	// "ongoing", "white" (white won), "black" (black won) or "draw"
+	static std::string Result(const Model& match)
+	{
+		ChessModel::GameState gameState = ChessModel::GAME_ONGOING;
+
+		if (!match.isGameFinished(gameState)) return "ongoing";
+		if (gameState == ChessModel::WHITE_WIN) return "white";
+		if (gameState == ChessModel::WHITE_LOSE) return "black";
+
+		return "draw";
+	}
+};

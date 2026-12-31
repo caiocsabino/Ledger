@@ -86,13 +86,19 @@ class Client:
         return command
 
     def move(self, match_id, mover, target, promotion=5, send=True):
-        white = self.model_match(match_id)["whiteStarterUID"] == self.id
-        self.issue("ApplyMoveToMatchCommand", m_matchUID=match_id, m_whiteTurn=white, m_moverIndex=mover,
+        """Applies the move locally first, then posts it (the server checks it and sends it to the opponent)."""
+        match = self.model_match(match_id)
+        white, ply = match["whiteStarterUID"] == self.id, match["plies"]
+        self.issue("ApplyMoveToMatchCommand", m_matchUID=match_id, m_ply=ply, m_whiteTurn=white, m_moverIndex=mover,
                    m_targetIndex=target, m_promotionType=promotion)
+        body = {"ply": ply, "whiteTurn": white, "moverIndex": mover, "targetIndex": target, "promotionType": promotion}
         if send:
-            status, reply = self.api.call("POST", f"/players/{self.id}/matches/{match_id}/moves", {
-                "whiteTurn": white, "moverIndex": mover, "targetIndex": target, "promotionType": promotion}, self.token)
+            status, reply = self.post_move(match_id, body)
             assert status == 200, reply
+        return body
+
+    def post_move(self, match_id, body):
+        return self.api.call("POST", f"/players/{self.id}/matches/{match_id}/moves", body, self.token)
 
     def receive(self, wait=5):
         status, reply = self.api.call("GET", f"/players/{self.id}/inbox?wait={wait}", token=self.token)
@@ -102,7 +108,8 @@ class Client:
                 self.issue("PlayerInitiateMatchCommand", m_matchUID=message["matchId"], m_enemyUID=message["enemyUID"],
                            m_whiteStarterUID=message["whiteStarterUID"])
             elif message["type"] == "move":
-                self.issue("ApplyMoveToMatchCommand", m_matchUID=message["matchId"], m_whiteTurn=message["whiteTurn"],
+                self.issue("ApplyMoveToMatchCommand", m_matchUID=message["matchId"], m_ply=message["ply"],
+                           m_whiteTurn=message["whiteTurn"],
                            m_moverIndex=message["moverIndex"], m_targetIndex=message["targetIndex"],
                            m_promotionType=message["promotionType"])
         return reply["messages"]
@@ -163,27 +170,44 @@ def main():
         match1 = reply["matchId"]
         check("first in the queue plays white", a.model_match(match1)["whiteStarterUID"] == a.id, a.state)
 
-        status, reply = api.call("POST", f"/players/{b.id}/matches/{match1}/moves",
-                                 {"whiteTurn": True, "moverIndex": 12, "targetIndex": 28, "promotionType": 5}, b.token)
+        status, reply = b.post_move(match1, {"ply": 0, "whiteTurn": True, "moverIndex": 12, "targetIndex": 28, "promotionType": 5})
         check("a player cannot send the other color's move", status == 403, reply)
+        status, reply = a.post_move(match1, {"ply": 0, "whiteTurn": True, "moverIndex": 0, "targetIndex": 16, "promotionType": 5})
+        check("an illegal move is refused by the server's copy of the match", status == 422
+              and reply["status"] == "illegal_move", reply)
 
         for mover, (frm, to) in zip([a, b, a, b], [(13, 21), (52, 36), (14, 30), (59, 31)]):
             mover.move(match1, frm, to)
             (b if mover is a else a).receive()
         check("checkmate ends match 1 on both copies", a.model_match(match1) is None and b.model_match(match1) is None)
         check("points with standard data (win 3, loss 0)", (a.model["m_totalPoints"], b.model["m_totalPoints"]) == (0, 3))
+        check("the server's copy of match 1 has the result", service.storage.get_match(match1)["result"] == "black")
+        status, reply = a.post_move(match1, {"ply": 4, "whiteTurn": True, "moverIndex": 12, "targetIndex": 20, "promotionType": 5})
+        check("no move after the end", status == 409 and reply["status"] == "match_finished", reply)
 
         for c in (a, b):
             status, reply = c.sync()
             check(f"sync of player {c.id}", status == 200 and reply["status"] == "ok", reply)
 
-        # ---- match 2 starts on 1.0.0, then both switch to 2.0.0 + new data inside the same sync batch ----
+        # ---- both switch to 2.0.0 + new data; the batch continues on the new binary after the switch ----
+        for c in (a, b):
+            c.issue("SelectDataAndVersion", m_data="2026_12_29", m_version="2.0.0")
+            c.issue("ApplyMoveToMatchCommand", m_matchUID=match1, m_ply=0, m_whiteTurn=True, m_moverIndex=12,
+                    m_targetIndex=28, m_promotionType=5)  # match 1 is over: this fails and changes nothing
+        commands_sent = len(a.pending)
+        status, reply = a.sync()
+        check("sync with SelectDataAndVersion in the middle", status == 200 and reply["logicVersion"] == "2.0.0"
+              and reply["dataVersion"] == "2026_12_29", reply)
+        status, reply = b.sync()
+        check("sync of the other player", status == 200, reply)
+
+        # ---- match 2, logic 2.0.0 + new data ----
         api.call("POST", f"/players/{a.id}/matchmaking", token=a.token)
         status, reply = api.call("POST", f"/players/{b.id}/matchmaking", token=b.token)
         a.receive(), b.receive()
         match2 = reply["matchId"]
-        for c in (a, b):
-            c.issue("SelectDataAndVersion", m_data="2026_12_29", m_version="2.0.0")
+        check("match 2 is on the players' versions", (service.storage.get_match(match2)["logic_version"],
+              service.storage.get_match(match2)["data_version"]) == ("2.0.0", "2026_12_29"))
 
         # the new data forbids the pawn's 2 cell move: the command fails (and is still part of the ledger)
         a.move(match2, 12, 28, send=False)
@@ -196,19 +220,16 @@ def main():
         check("taking the king ends match 2", a.model_match(match2) is None and b.model_match(match2) is None)
         check("points with the new data (win 5, loss 1)", (a.model["m_totalPoints"], b.model["m_totalPoints"]) == (5, 4),
               (a.model["m_totalPoints"], b.model["m_totalPoints"]))
-
-        commands_sent = len(a.pending)
-        status, reply = a.sync()
-        check("sync with SelectDataAndVersion in the middle", status == 200 and reply["logicVersion"] == "2.0.0"
-              and reply["dataVersion"] == "2026_12_29", reply)
-        status, reply = b.sync()
-        check("sync of the other player", status == 200, reply)
+        check("the server's copy of match 2 has the result", service.storage.get_match(match2)["result"] == "white")
+        for c in (a, b):
+            status, reply = c.sync()
+            check(f"sync of match 2 for player {c.id}", status == 200, reply)
         stored = service.storage.get_player(a.id)
         check("stored state is the client's", stored["state"] == a.state)
         check("created versions kept after the switch", (stored["created_logic_version"], stored["logic_version"])
               == ("1.0.0", "2.0.0") and a.model["m_createdDataVersion"] == "2026_12_28")
         check("every command is stored", service.storage.command_count(a.id) == a.model["m_totalCommandsExecuted"])
-        check("batch had commands on both versions", commands_sent > 5)
+        check("batch had commands on both versions", commands_sent == 2)
 
         # ---- resend and cheating ----
         old = {"m_modelID": a.id, "m_timestamp": int(time.time()), "m_sequenceNumber": 0,
@@ -236,6 +257,61 @@ def main():
         d.pending[0]["m_extra"] = 1
         status, reply = d.sync()
         check("command with an unknown field is a desync", status == 409 and "unknown" in reply.get("reason", ""), reply)
+
+        # ---- outside facts: matches and opponent moves must be the server's ----
+        e = Client(api, catalog, work)
+        e.issue("PlayerInitiateMatchCommand", m_matchUID=match2, m_enemyUID=a.id, m_whiteStarterUID=e.id)
+        status, reply = e.sync()
+        check("a match the player is not in is a desync", status == 409 and reply["status"] == "desync", reply)
+
+        f, g = Client(api, catalog, work), Client(api, catalog, work)
+        status, reply = api.call("POST", f"/players/{a.id}/matchmaking", token=a.token)
+        api.call("POST", f"/players/{f.id}/matchmaking", token=f.token)
+        status, reply = api.call("GET", f"/players/{a.id}/inbox", token=a.token)
+        check("players on other versions are not paired", reply["messages"] == [], reply)
+        api.call("DELETE", f"/players/{a.id}/matchmaking", token=a.token)
+        status, reply = api.call("POST", f"/players/{g.id}/matchmaking", token=g.token)
+        f.receive(), g.receive()
+        match3 = reply["matchId"]
+        check("f plays white in match 3", f.model_match(match3)["whiteStarterUID"] == f.id)
+
+        f.move(match3, 12, 28)
+        g.receive()
+        status, reply = f.post_move(match3, {"ply": 0, "whiteTurn": True, "moverIndex": 12, "targetIndex": 28, "promotionType": 5})
+        check("a resent move is refused by its ply", status == 409 and reply["status"] == "wrong_ply" and reply["plies"] == 1, reply)
+
+        black_move = g.move(match3, 52, 36, send=False)
+        status, reply = g.sync()
+        check("an own move that was not posted is not a desync", status == 409 and reply["status"] == "move_not_posted", reply)
+        status, reply = g.post_move(match3, black_move)
+        check("posting it", status == 200, reply)
+        status, reply = g.sync()
+        check("then the sync is accepted", status == 200, reply)
+
+        # f makes up black's reply instead of receiving the real one
+        f.issue("ApplyMoveToMatchCommand", m_matchUID=match3, m_ply=1, m_whiteTurn=False, m_moverIndex=51,
+                m_targetIndex=35, m_promotionType=5)
+        status, reply = f.sync()
+        check("a made-up opponent move is a desync", status == 409 and reply["status"] == "desync"
+              and "differs" in reply["reason"], reply)
+
+        h = Client(api, catalog, work)
+        api.call("POST", f"/players/{h.id}/matchmaking", token=h.token)
+        status, reply = api.call("POST", f"/players/{g.id}/matchmaking", token=g.token)
+        h.receive(), g.receive()
+        match4 = reply["matchId"]
+        h.move(match4, 12, 28)
+        h.issue("ApplyMoveToMatchCommand", m_matchUID=match4, m_ply=1, m_whiteTurn=False, m_moverIndex=52,
+                m_targetIndex=36, m_promotionType=5)
+        status, reply = h.sync()
+        check("an opponent move that was never made is a desync", status == 409 and "never made" in reply.get("reason", ""), reply)
+
+        # a finished match started again would replay its moves and give its points again
+        a.issue("PlayerInitiateMatchCommand", m_matchUID=match2, m_enemyUID=b.id, m_whiteStarterUID=a.id)
+        status, reply = a.sync()
+        check("starting a match again is a desync", status == 409 and "already" in reply.get("reason", ""), reply)
+        status, reply = api.call("POST", f"/players/{a.id}/matchmaking", token=a.token)
+        check("a flagged player cannot matchmake", status == 403, reply)
     finally:
         server.shutdown()
         workers.stop()

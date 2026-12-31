@@ -43,13 +43,33 @@ CREATE TABLE IF NOT EXISTS syncs (
     server_state TEXT
 );
 CREATE INDEX IF NOT EXISTS syncs_player ON syncs (player_id, id);
+-- the server's own copy of every match: moves are checked with it before the opponent receives them
 CREATE TABLE IF NOT EXISTS matches (
-    id         INTEGER PRIMARY KEY AUTOINCREMENT,
-    white_id   INTEGER NOT NULL,
-    black_id   INTEGER NOT NULL,
-    created_at REAL NOT NULL
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    white_id      INTEGER NOT NULL,
+    black_id      INTEGER NOT NULL,
+    logic_version TEXT NOT NULL,              -- both players are on these versions (matchmaking pairs only those)
+    data_version  TEXT NOT NULL,
+    state         TEXT NOT NULL DEFAULT '',   -- the match model JSON, '' before the first move
+    plies         INTEGER NOT NULL DEFAULT 0, -- moves accepted so far
+    last_move_ts  INTEGER NOT NULL DEFAULT 0,
+    result        TEXT NOT NULL DEFAULT 'ongoing',  -- ongoing | white | black | draw
+    white_joined  INTEGER NOT NULL DEFAULT 0, -- the player synced its PlayerInitiateMatchCommand
+    black_joined  INTEGER NOT NULL DEFAULT 0,
+    created_at    REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS match_moves (
+    match_id   INTEGER NOT NULL,
+    ply        INTEGER NOT NULL,              -- 0 = white's first move
+    player_id  INTEGER NOT NULL,
+    move       TEXT NOT NULL,                 -- {"whiteTurn", "moverIndex", "targetIndex", "promotionType"}
+    created_at REAL NOT NULL,
+    PRIMARY KEY (match_id, ply)
 );
 """
+
+MATCH_COLUMNS = ("id", "white_id", "black_id", "logic_version", "data_version", "state", "plies", "last_move_ts", "result",
+                 "white_joined", "black_joined")
 
 PLAYER_COLUMNS = ("id", "created_logic_version", "created_data_version", "logic_version", "data_version",
                   "assigned_data_version", "state", "state_hash", "seq", "flagged", "flag_reason")
@@ -112,8 +132,9 @@ class Storage:
 
     # ---- syncs ----
 
-    def commit_sync(self, player_id, expected_seq, logic, data, state, commands, client_state):
-        """Stores the verified state and its commands. False if another sync changed the player first."""
+    def commit_sync(self, player_id, expected_seq, logic, data, state, commands, client_state, joined_matches=()):
+        """Stores the verified state and its commands, and marks the matches the player started.
+        False if another sync changed the player first."""
         now = time.time()
         with self._db() as db:
             cur = db.execute(
@@ -128,6 +149,9 @@ class Storage:
                 " VALUES (?, ?, 'accepted', ?, NULL, NULL)", (player_id, now, json.dumps(commands))).lastrowid
             db.executemany("INSERT INTO commands (player_id, seq, command, sync_id) VALUES (?, ?, ?, ?)",
                            [(player_id, c["m_sequenceNumber"], json.dumps(c, separators=(",", ":")), sync_id) for c in commands])
+            for match_id in joined_matches:
+                db.execute("UPDATE matches SET white_joined = white_joined OR white_id=?, black_joined = black_joined OR black_id=?"
+                           " WHERE id=?", (player_id, player_id, match_id))
             return True
 
     def flag_desync(self, player_id, reason, commands, client_state, server_state):
@@ -144,14 +168,34 @@ class Storage:
 
     # ---- matches ----
 
-    def create_match(self, white_id, black_id):
+    def create_match(self, white_id, black_id, logic, data):
         with self._db() as db:
-            return db.execute("INSERT INTO matches (white_id, black_id, created_at) VALUES (?, ?, ?)",
-                              (white_id, black_id, time.time())).lastrowid
+            return db.execute("INSERT INTO matches (white_id, black_id, logic_version, data_version, created_at) VALUES (?, ?, ?, ?, ?)",
+                              (white_id, black_id, logic, data, time.time())).lastrowid
 
     def get_match(self, match_id):
-        row = self._db().conn.execute("SELECT id, white_id, black_id FROM matches WHERE id=?", (match_id,)).fetchone()
+        if type(match_id) is not int:
+            return None
+        row = self._db().conn.execute(f"SELECT {', '.join(MATCH_COLUMNS)} FROM matches WHERE id=?", (match_id,)).fetchone()
         return dict(row) if row else None
+
+    def add_match_move(self, match_id, ply, player_id, move, timestamp, state, result):
+        """Stores an accepted move and the match after it. False if this ply was taken first (a resend or a race)."""
+        with self._db() as db:
+            cur = db.execute("UPDATE matches SET state=?, plies=plies+1, last_move_ts=?, result=?"
+                             " WHERE id=? AND plies=? AND result='ongoing'", (state, timestamp, result, match_id, ply))
+            if cur.rowcount != 1:
+                db.rollback()
+                return False
+            db.execute("INSERT INTO match_moves (match_id, ply, player_id, move, created_at) VALUES (?, ?, ?, ?, ?)",
+                       (match_id, ply, player_id, json.dumps(move), time.time()))
+            return True
+
+    def get_match_move(self, match_id, ply):
+        if type(ply) is not int:
+            return None
+        row = self._db().conn.execute("SELECT move FROM match_moves WHERE match_id=? AND ply=?", (match_id, ply)).fetchone()
+        return json.loads(row["move"]) if row else None
 
 
 class _Transaction:

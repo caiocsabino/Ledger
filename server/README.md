@@ -9,7 +9,9 @@ Python server for a live game written on the ledger framework (here `chess/`). I
   the result with the state the client sent. A mismatch flags the player;
 * follows `SelectDataAndVersion` commands: the state is saved, and the remaining commands continue in the binary
   of the new version and data;
-* matchmaking (first request plays white) and relaying moves between the two players of a match.
+* matchmaking (first request plays white, only players on the same logic and data version are paired);
+* referees matches: it keeps its own copy of every match, checks each posted move with it and stores it, and only
+  then sends it to the opponent. At sync, a player's match commands must match those records (see below).
 
 ## Run
 
@@ -57,13 +59,31 @@ the compose file).
 | `POST /players/<id>/sync` | `{"commands": [...], "state": "<player model JSON text>"}` |
 | `POST`/`DELETE /players/<id>/matchmaking` | join / leave the queue |
 | `GET /players/<id>/inbox?wait=20` | `match` and `move` messages (long poll) |
-| `POST /players/<id>/matches/<match>/moves` | `{"whiteTurn", "moverIndex", "targetIndex", "promotionType"}` |
+| `POST /players/<id>/matches/<match>/moves` | `{"ply", "whiteTurn", "moverIndex", "targetIndex", "promotionType"}` |
 
 Calls on `/players/<id>/...` need `Authorization: Bearer <token>` (the token from `POST /players`).
 
 Sync replies: `200 ok`; `409 out_of_order` with `serverSequence` (a resend or a gap: resend from there, not a
 desync); `409 desync` (the player is now flagged); `403 flagged`; `409 unknown_version` / `logic_downgrade`
-(a `SelectDataAndVersion` to a version this server does not have).
+(a `SelectDataAndVersion` to a version this server does not have); `409 move_not_posted` (the sync has one of
+the player's own moves that was never posted: post it and sync again, not a desync).
+
+Move replies: `200 accepted` with the `result` (`ongoing`, `white`, `black`, `draw`); `409 wrong_ply` with `plies`
+(a resend, or the opponent's last move was not applied yet); `403` not your turn; `422 illegal_move`;
+`409 match_finished`. The ply is the move's position in the match: 0 is white's first move.
+
+### Checking what comes from outside the player
+
+Replaying a sync only proves the commands agree with each other, so a client could make up an opponent, or
+the opponent's moves, and win. `game.py` checks every command that executed against the server's records:
+
+* `PlayerInitiateMatchCommand`: the match exists, with this player, this opponent and these colors, and the
+  player has not started it before (starting it again would replay its moves and give its points again);
+* `ApplyMoveToMatchCommand`: the move at that ply was posted and has the same fields. Since the player model
+  also requires the plies in order, each copy of a match is exactly the server's moves, and so are its points.
+
+A move is posted before the sync that contains it. Both players of a match are on the logic and data version
+the match was created with: do not switch versions (`SelectDataAndVersion`) while matches are ongoing.
 
 The state is the player model JSON **as text**: it is compared byte for byte, so send it exactly as the binary
 or the game wrote it.
@@ -86,10 +106,12 @@ A game provides `logic/player.h` with a `PlayerModel` (derived from `LedgerPlaye
 ## Storage
 
 * SQLite (`storage.py`) is the source of truth: `players` (state text, its hash, versions, flag), `commands`
-  (every accepted command), `syncs` (every batch; desyncs keep the client's and the server's state), `matches`.
+  (every accepted command), `syncs` (every batch; desyncs keep the client's and the server's state), `matches`
+  (players, versions, the server's copy of the match, result) and `match_moves` (every accepted move by ply).
+  The schema changed when match moves were added: an older database file must be deleted.
   A sync is stored only if the player's sequence number is still the one it started from.
 * Redis (`cache.py`): one sync at a time per player, a cache of verified states, the matchmaking queue and the
-  inboxes. Losing Redis loses queued matchmaking requests and unread messages, never player state.
+  inboxes (one matchmaking queue per logic + data version). Losing Redis loses queued matchmaking requests and unread messages, never player state.
 
 ## Test
 
